@@ -9,6 +9,17 @@ export type RunChain = components["schemas"]["RunChain"];
 /** When the source ends, as the editor offers it. */
 export type HandoffWhen = "completed" | "failed" | "any";
 
+/** One parameter row of the editor. `id` stays the same while its name is edited. */
+export type HandoffParameter = { id: number; key: string; value: string };
+
+let nextParameterId = 0;
+
+/** A parameter row with an id of its own, for a stable React key. */
+export function parameterRow(key: string, value: string): HandoffParameter {
+  nextParameterId += 1;
+  return { id: nextParameterId, key, value };
+}
+
 /** The editor's form: everything a handoff rule is built from. */
 export type HandoffForm = {
   from: string;
@@ -17,8 +28,8 @@ export type HandoffForm = {
   to: string;
   /** For an agent target: the prompt template. */
   prompt: string;
-  /** For a flow target: parameter templates by name. */
-  parameters: { key: string; value: string }[];
+  /** For a flow target: parameter templates by name. `id` only keys the row in the editor. */
+  parameters: HandoffParameter[];
   copyParameters: boolean;
   passResult: boolean;
   maxPerChain: number | null;
@@ -118,7 +129,9 @@ export function formOf(rule: Rule, from: string): HandoffForm {
     condition: rule.condition ?? "",
     to: action?.flow ?? "",
     prompt: typeof prompt?.[1] === "string" ? prompt[1] : "",
-    parameters: params.filter(([k]) => k !== "prompt").map(([key, value]) => ({ key, value: String(value) })),
+    parameters: params
+      .filter(([k]) => k !== "prompt")
+      .map(([key, value]) => parameterRow(key, String(value))),
     copyParameters: action?.copy_parameters ?? false,
     passResult: action?.pass_result !== false,
     maxPerChain: rule.max_per_chain ? rule.max_per_chain : null,

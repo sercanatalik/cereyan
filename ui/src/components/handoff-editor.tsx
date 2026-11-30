@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input, Select, Textarea } from "@/components/ui/input";
-import { type HandoffForm, type HandoffWhen, type Rule, reachesBack } from "@/lib/handoffs";
+import { type HandoffForm, type HandoffWhen, parameterRow, type Rule, reachesBack } from "@/lib/handoffs";
 
 export type Target = { name: string; kind: "agent" | "flow"; description?: string };
 
@@ -100,7 +100,7 @@ export function HandoffEditor({
         <fieldset className="flex flex-col gap-2 text-xs text-muted-foreground">
           <legend>With parameters (templated)</legend>
           {form.parameters.map((p, i) => (
-            <div key={`${i}-${p.key}`} className="flex gap-2">
+            <div key={p.id} className="flex gap-2">
               <Input
                 aria-label={`Parameter ${i + 1} name`}
                 className="w-1/3 font-mono"
@@ -127,7 +127,7 @@ export function HandoffEditor({
             variant="outline"
             size="sm"
             className="self-start"
-            onClick={() => set({ parameters: [...form.parameters, { key: "", value: "{{ result }}" }] })}
+            onClick={() => set({ parameters: [...form.parameters, parameterRow("", "{{ result }}")] })}
           >
             Add parameter
           </Button>
