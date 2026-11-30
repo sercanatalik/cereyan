@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 3.4.0 (2026-11-30)
+
+- **Dependencies upgraded** to their newest compatible releases: Rust crates (among them `pyo3` 0.29.3, `hyper` 1.13, `rustls` 0.23.46), Python packages, and the UI's packages (React 19.3, Biome 2.6). The `cereyan[pydantic-ai]` extra is tested from `pydantic-ai-slim` 2.36 through 2.77, including 2.60's change to how a retried tool call reaches the model, which durable agents replay unchanged.
 
 - **Changed: processors and warm engines are two numbers.** `max_engines` (processors) still caps the runs executing at once, at most the CPU count. The new `warm_engines` (`[server] warm_engines`, `--warm-engines`, `PATCH /api/settings`, the Queue page) caps the engine processes kept ready, idle or busy, and defaults to one per served module, at most twice the CPU count. An engine whose module has a run waiting stays warm until a processor frees, instead of being stopped so another module's engine can start. A server with 9 modules on 4 processors now starts about one engine per module rather than one per run: in the churn benchmark, 64 runs took 1.2 s with 0.14 engine starts per run, against 1.5 s and 1.0 before. **Behaviour change:** a server serving several modules keeps more Python processes alive (up to twice its CPU count); set `warm_engines` equal to `max_engines` for the previous footprint. [Processors and the queue](https://sercanatalik.github.io/cereyan/concepts/engines-and-home/#processors-and-the-queue)
 - **`@flow(holds_processor=False)`.** Runs of a flow that holds a run open and mostly waits, such as a stream watcher, execute without taking a processor, so on a one-processor server they no longer block every other flow. Each still needs a warm engine, and the setting survives a server restart. Not for CPU-heavy work, and not with `isolated=True`.

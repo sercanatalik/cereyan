@@ -91,28 +91,29 @@ test("histogram buckets runs by state", () => {
 const grouped = (id: number, name: string, project: string, group: string | null, type: string) =>
   ({ ...runs[0], id, name, project, group, state: { ...runs[0].state, type, name: type } }) as any;
 
+// Swaps the data from inside the tree: `rerender` would drop the router context.
+function LiveRunTable({ rows }: { rows: ReturnType<typeof grouped>[] }) {
+  const [data, setData] = useState(rows);
+  return (
+    <>
+      <button
+        type="button"
+        onClick={() => setData((d) => [grouped(2, "two", "analytics", "nightly", "Completed"), d[0], d[2]])}
+      >
+        complete it
+      </button>
+      <RunTable runs={data} grouped />
+    </>
+  );
+}
+
 test("grouped run table nests runs project then group and rolls up their states", async () => {
   const rows = [
     grouped(1, "one", "warehouse", "nightly", "Completed"),
     grouped(2, "two", "analytics", "nightly", "Failed"),
     grouped(3, "three", "warehouse", null, "Completed"),
   ];
-  // Swap the data from inside the tree: `rerender` would drop the router context.
-  function Live() {
-    const [data, setData] = useState(rows);
-    return (
-      <>
-        <button
-          type="button"
-          onClick={() => setData((d) => [grouped(2, "two", "analytics", "nightly", "Completed"), d[0], d[2]])}
-        >
-          complete it
-        </button>
-        <RunTable runs={data} grouped />
-      </>
-    );
-  }
-  renderWithRouter(<Live />);
+  renderWithRouter(<LiveRunTable rows={rows} />);
   await waitFor(() => expect(screen.getByTestId("project-warehouse")).toBeInTheDocument());
   // A group name used in two projects appears under each, never merged.
   expect(screen.getByTestId("group-warehouse/nightly")).toBeInTheDocument();

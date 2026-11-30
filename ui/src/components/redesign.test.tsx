@@ -299,18 +299,19 @@ test("the sidebar carries the sections in their groups, the scope picker only on
   expect(document.documentElement.classList.contains("dark")).toBe(true);
 });
 
+function ProjectProbe({ override }: { override?: string }) {
+  const { project, setProject } = useProject(override);
+  return (
+    <button type="button" onClick={() => setProject("warehouse")}>
+      {project ?? "all"}
+    </button>
+  );
+}
+
 test("project scope persists and a deep link overrides it", () => {
-  function Probe({ override }: { override?: string }) {
-    const { project, setProject } = useProject(override);
-    return (
-      <button type="button" onClick={() => setProject("warehouse")}>
-        {project ?? "all"}
-      </button>
-    );
-  }
   const { unmount } = render(
     <ProjectProvider>
-      <Probe />
+      <ProjectProbe />
     </ProjectProvider>,
   );
   fireEvent.click(screen.getByRole("button"));
@@ -319,7 +320,7 @@ test("project scope persists and a deep link overrides it", () => {
   unmount();
   render(
     <ProjectProvider>
-      <Probe override="ml" />
+      <ProjectProbe override="ml" />
     </ProjectProvider>,
   );
   expect(screen.getByRole("button")).toHaveTextContent("ml");

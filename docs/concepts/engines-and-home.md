@@ -60,7 +60,7 @@ Each module needs its own engine, and a long-running flow holds one for as long 
 
 The Queue page shows both numbers and changes them: processors, or `PATCH /api/settings {"max_engines": n}`, and warm engines, or `PATCH /api/settings {"warm_engines": n}`. Each applies at once and is written under `[server]` in `cereyan.toml`. Removing a processor stops nothing: runs executing above the new count finish, and the next run waits for a free processor. Removing a warm engine asks an idle one to exit, or marks a busy one *draining*: it finishes its run, then exits. Processors cannot go above the machine's CPU count, so work that mostly waits on the network gets its parallelism from concurrent tasks inside a run, or from `holds_processor=False`, rather than from more processors. Warm engines have no hard cap; above twice the CPU count the server warns, since each one is a Python process (watch `cereyan_engines_resident_bytes`). Setting `warm_engines` to the processor count restores the smaller footprint of earlier versions.
 
-![The Queue page: a Processors card showing four idle processors of 14 CPUs with add and remove buttons and a CPU gauge, an empty In line table, and three runs for later under Joining the line](../images/queue.png)
+![The Queue page: the Capacity card with 4 processors of 18 CPUs and 12 warm engines, each with add and remove buttons, a CPU gauge, and twelve idle engine tiles showing the module each has loaded](../images/queue.png)
 
 The Settings page lists the engines with their PID, module, runs done, and current run.
 

@@ -58,11 +58,11 @@ The **tasks rail** on the left lists every task run with its state in words, dur
 
 ## Queue
 
-![The Queue page: the Capacity card with busy processors out of 14 CPUs, the queue-depth sparkline, add and remove buttons, and a slot per processor, over the Up next card with its Ready to start and Starting later sections](../images/queue.png)
+![The Queue page: the Capacity card with busy processors and the machine's CPU use, the queue-depth sparkline, add and remove buttons for processors (4 of 18 CPUs) and for warm engines (12 in use of 12), and a tile per warm engine with the module it has loaded, over the Up next card with its Ready to start and Starting later sections](../images/queue.png)
 
 The one line every run waits in, whatever created it. A line at the top says how many runs are executing and waiting.
 
-- **Capacity**: how many processors are busy, the machine's CPU use, and the queue depth over the last hour. **+** and **−** add or remove processors while the server runs, and a removed processor finishes its run first. Each processor is a slot, grouped by host: running with its run, flow, and task, idle with the module it has loaded, or draining.
+- **Capacity**: how many processors are busy, the machine's CPU use, and the queue depth over the last hour. **+** and **−** change the processors (runs that execute at once) and the warm engines (engine processes kept ready) while the server runs; removing a processor stops nothing, and a removed warm engine finishes its run first. Each warm engine is a tile, grouped by host: running with its run, flow, and task, idle with the module it has loaded, or draining.
 - **Up next**: **Ready to start** lists the runs in line in dispatch order, with why each can or cannot start yet and how many went ahead of it. **Starting later** lists the runs due in the next hour, including the waiting run of each continuous schedule with a switch to pause or resume its loop; none of them holds a processor.
 - **How the queue works** opens a short explanation of the line.
 

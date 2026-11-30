@@ -40,7 +40,9 @@ def script(messages: list, info: AgentInfo) -> ModelResponse:
     kind = getattr(last, "part_kind", "")
     if kind == "user-prompt":
         return ModelResponse(parts=[ToolCallPart("lookup", {"q": "orders"}, tool_call_id="call-1")])
-    if kind == "retry-prompt":
+    # A tool's ModelRetry reaches the model as a `retry-prompt` part up to Pydantic AI 2.59,
+    # and from 2.60 as the tool's own return with `outcome="retried"`.
+    if kind == "retry-prompt" or (kind == "tool-return" and getattr(last, "outcome", None) == "retried"):
         return ModelResponse(parts=[ToolCallPart("lookup", {"q": "orders-2026"}, tool_call_id="call-2")])
     return ModelResponse(parts=[TextPart(f"answer from {last.content}")])
 
