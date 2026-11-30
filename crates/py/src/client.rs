@@ -327,10 +327,15 @@ impl Inner {
         if status >= 300 {
             return Err(format!("heartbeat status {status}"));
         }
-        let cancel = value
-            .get("cancel")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        // `active: false`: the server no longer has this run among its active
+        // ones (it was ended there, or deleted). Executing it further would run
+        // a body the server calls over, so it is stopped like a cancel.
+        let ended = value.get("active").and_then(|v| v.as_bool()) == Some(false);
+        let cancel = ended
+            || value
+                .get("cancel")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
         let mut runs = self.runs.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(buf) = runs.get_mut(&run_id) {
             buf.last_contact = Some(Instant::now());

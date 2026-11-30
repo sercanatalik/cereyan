@@ -124,11 +124,33 @@ fn claim(state: &AppState, run_id: i64) -> ApiResult<i64> {
     Ok(state.store.claim_run(run_id, &host, slot, source_hash)?)
 }
 
+/// End a run that is Cancelling and that no engine will stop: one never handed
+/// out, or one whose engine has asked for work again.
+pub(crate) fn end_cancelling(state: &AppState, run_id: i64) {
+    let cancelling = state
+        .index
+        .get(run_id)
+        .is_some_and(|r| r.state.state_type == cereyan_core::StateType::Cancelling);
+    if cancelling {
+        let _ = state.transition_run(
+            run_id,
+            cereyan_core::State::new(cereyan_core::StateType::Cancelled).with_message("cancelled"),
+            false,
+        );
+    }
+}
+
 async fn build_work_item(state: &Arc<AppState>, run_id: i64) -> ApiResult<Option<WorkItem>> {
     let Some(run) = state.store.get_run(run_id)? else {
         return Ok(None);
     };
     if run.state.is_terminal() {
+        return Ok(None);
+    }
+    if run.state.state_type == cereyan_core::StateType::Cancelling {
+        // Cancelled while it was being handed over: it never reaches the
+        // engine, so it is over now.
+        end_cancelling(state, run_id);
         return Ok(None);
     }
     let Some(flow) = state.store.get_flow(run.flow_id)? else {
@@ -316,6 +338,11 @@ pub async fn work(
                 (req.engine_id.clone(), req.pid, key.clone(), url.clone());
             tokio::task::spawn_blocking(move || {
                 let decision = st.supervisor.take_work(&engine_id, pid, &key, &url);
+                // An engine that asks for work has let go of its run: one that
+                // was being cancelled is over.
+                for run_id in st.supervisor.take_returned() {
+                    end_cancelling(&st, run_id);
+                }
                 let handoff = match decision {
                     WorkDecision::Run(run_id) => Some(Handoff::new(&st, run_id)),
                     _ => None,

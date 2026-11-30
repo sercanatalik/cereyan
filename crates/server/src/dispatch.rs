@@ -1023,6 +1023,83 @@ mod priority_tests {
         assert_eq!(slot_used(&state, &flow), Some(0.0));
     }
 
+    fn plain_run(state: &AppState, name: &str, scheduled: Option<i64>) -> (Flow, Run) {
+        let flow = upstream_of(state, "etl");
+        let (id, _) = state
+            .store
+            .create_run_full(cereyan_store::CreateRun {
+                flow_id: flow.id,
+                name: name.into(),
+                parameters: "{}".into(),
+                tags: "[]".into(),
+                created_by: "test".into(),
+                initial_state: Some(State::new(StateType::Scheduled)),
+                scheduled_time: scheduled,
+                ..Default::default()
+            })
+            .unwrap();
+        let run = state.store.get_run(id).unwrap().unwrap();
+        (flow, run)
+    }
+
+    fn state_type_of(state: &AppState, id: i64) -> StateType {
+        state.store.get_run(id).unwrap().unwrap().state.state_type
+    }
+
+    /// A cancel is decided from who holds the run when it is applied, not
+    /// from the state its caller read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancel_is_decided_by_who_holds_the_run() {
+        use crate::api::runs::cancel_inner;
+        use crate::supervisor::{EngineKey, WorkDecision};
+        let dir = TempDir::new().unwrap();
+        let state = state_with_flows(&dir, &[("p", "etl", None, None)]);
+        // Room for the engine this test polls as, beside any the server starts.
+        state.supervisor.set_warm_engines(8);
+        // In line: cancelled at once.
+        let (flow, queued) = plain_run(&state, "queued", None);
+        enqueue_run(&state, &queued, &flow, None);
+        cancel_inner(&state, &queued).await.unwrap();
+        assert_eq!(state_type_of(&state, queued.id), StateType::Cancelled);
+        // Taken by an engine after the caller read it as Scheduled: the stale
+        // snapshot must not make it Cancelled outright.
+        let (flow, held) = plain_run(&state, "held", None);
+        enqueue_run(&state, &held, &flow, None);
+        let key = EngineKey::from_flow(&flow);
+        let st = state.clone();
+        let taken = tokio::task::spawn_blocking(move || st.supervisor.take_work("e1", 1, &key, ""))
+            .await
+            .unwrap();
+        assert!(matches!(taken, WorkDecision::Run(id) if id == held.id));
+        assert_eq!(
+            held.state.state_type,
+            StateType::Scheduled,
+            "the caller's stale copy"
+        );
+        cancel_inner(&state, &held).await.unwrap();
+        assert_eq!(state_type_of(&state, held.id), StateType::Cancelling);
+        // A repeated cancel is not an error.
+        cancel_inner(&state, &held).await.unwrap();
+        assert_eq!(state_type_of(&state, held.id), StateType::Cancelling);
+        // The engine asks for work again: the run it let go of is over.
+        let key = EngineKey::from_flow(&flow);
+        let st = state.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = st.supervisor.take_work("e1", 1, &key, "");
+            for run_id in st.supervisor.take_returned() {
+                crate::api::engine::end_cancelling(&st, run_id);
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(state_type_of(&state, held.id), StateType::Cancelled);
+        // A run for later, never queued: no engine, cancelled at once.
+        let later = cereyan_core::now_micros() + 3_600_000_000;
+        let (_, future) = plain_run(&state, "later", Some(later));
+        cancel_inner(&state, &future).await.unwrap();
+        assert_eq!(state_type_of(&state, future.id), StateType::Cancelled);
+    }
+
     /// A run takes its own priority when nothing depends on it.
     #[test]
     fn a_run_with_no_dependents_keeps_its_own_priority() {

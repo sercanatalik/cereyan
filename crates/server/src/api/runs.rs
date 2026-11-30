@@ -1140,16 +1140,34 @@ pub async fn transition_run(
     Json(body): Json<TransitionBody>,
 ) -> ApiResult<Json<Run>> {
     super::engine::check_lease(&state, id, &headers)?;
+    // A transition under a lease comes from the engine executing the run.
+    let from_engine = headers.contains_key(super::engine::LEASE_HEADER);
     let proposed = RunState::from_parts(
         body.state_type,
         body.name.as_deref(),
         body.message,
         body.details,
     );
+    // The engine ending its own run is past the body: tell the supervisor
+    // first, so the run's end frees its processor in the same step.
+    let ends_run =
+        from_engine && (proposed.is_terminal() || proposed.state_type == StateType::Paused);
     let st = state.clone();
-    let result = tokio::task::spawn_blocking(move || st.transition_run(id, proposed, body.force))
-        .await
-        .map_err(|e| ApiError::Internal(e.to_string()))??;
+    let result = tokio::task::spawn_blocking(move || {
+        if ends_run {
+            st.supervisor.engine_is_ending(id);
+        }
+        let result = st.transition_run(id, proposed, body.force);
+        if ends_run {
+            // Accepted or refused, the mark must not outlive this request. A
+            // refused end (the server ended the run first) still means the
+            // engine is done with it.
+            st.supervisor.engine_reported_end(id);
+        }
+        result
+    })
+    .await
+    .map_err(|e| ApiError::Internal(e.to_string()))??;
     match result {
         TransitionResult::Accepted(run) => Ok(Json(*run)),
         TransitionResult::Rejected { reason, current } => Err(ApiError::Conflict(
@@ -1167,23 +1185,23 @@ pub async fn cancel_inner(state: &Arc<AppState>, run: &Run) -> ApiResult<Run> {
     if run.state.is_terminal() {
         return Ok(run.clone());
     }
-    let queued = state.supervisor.queued(run.id);
-    let has_engine = state.supervisor.engine_for_run(run.id).is_some()
-        || state.index.get(run.id).and_then(|r| r.engine_pid).is_some();
-    let immediate = queued
-        || !has_engine
-        || matches!(
-            run.state.state_type,
-            StateType::Scheduled | StateType::Pending
-        );
     let st = state.clone();
     let run_id = run.id;
     let result = tokio::task::spawn_blocking(move || {
-        if immediate {
-            st.supervisor.dequeue(run_id);
-            st.transition_run(run_id, RunState::new(StateType::Cancelled), false)
-        } else {
+        // Decided here, from who holds the run now, never from the state the
+        // caller read: a run can go from Pending to Running in between, and
+        // one marked Cancelled outright would leave its engine executing it.
+        //
+        // Taking it out of the line is done under the lock `take_work` takes a
+        // run with, so a run that was still queued has no engine and cannot
+        // get one. Otherwise an engine holds it, or is being handed it, and
+        // must be asked to stop. Anything else (a run for later, a paused run)
+        // has no engine at all.
+        let queued = st.supervisor.dequeue(run_id);
+        if !queued && st.supervisor.run_is_held(run_id) {
             st.transition_run(run_id, RunState::new(StateType::Cancelling), false)
+        } else {
+            st.transition_run(run_id, RunState::new(StateType::Cancelled), false)
         }
     })
     .await
@@ -1199,6 +1217,13 @@ pub async fn cancel_inner(state: &Arc<AppState>, run: &Run) -> ApiResult<Run> {
             });
             Ok(run)
         }
+        // It ended between the caller's read and this cancel, or is already
+        // being cancelled: nothing more to do, the same answer as for a run
+        // that was already over. A repeated cancel is not an error.
+        TransitionResult::Rejected {
+            reason: "terminal" | "duplicate" | "cancelling",
+            ..
+        } => Ok(state.store.get_run(run.id)?.unwrap_or_else(|| run.clone())),
         TransitionResult::Rejected { reason, current } => Err(ApiError::Conflict(
             serde_json::to_value(TransitionRejected {
                 error: format!("cannot cancel: {reason}"),

@@ -69,7 +69,7 @@ wheels = [
 
 [[package]]
 name = "cereyan"
-version = "3.4.1"
+version = "3.4.2"
 source = { editable = "." }
 
 [package.optional-dependencies]

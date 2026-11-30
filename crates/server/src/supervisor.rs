@@ -141,6 +141,12 @@ pub struct Engine {
     pub on_job: bool,
     /// Whether its current run counts against the processors; true when idle.
     pub holds_processor: bool,
+    /// Its run ended on the server and it has not asked for work since: it may
+    /// still be executing that run's body, so it is busy until it polls, or
+    /// until it reports the end itself.
+    pub finishing: bool,
+    /// The run `finishing` is about.
+    pub last_run: Option<i64>,
 }
 
 /// Why an engine was told to exit. Sent to the engine with `exit` and logged.
@@ -479,12 +485,15 @@ impl Engine {
             idle_since: Instant::now(),
             on_job: false,
             holds_processor: true,
+            finishing: false,
+            last_run: None,
         }
     }
 
-    /// Executing a run or a job: not available, not evictable.
+    /// Executing a run or a job, or not yet back from one: not available, not
+    /// evictable.
     pub fn is_busy(&self) -> bool {
-        self.current_run.is_some() || self.on_job
+        self.current_run.is_some() || self.on_job || self.finishing
     }
 
     /// Ask the engine to exit at its next poll, for `reason`.
@@ -498,7 +507,7 @@ impl Engine {
         match (self.current_run, self.drained_at, self.polled) {
             (Some(_), Some(_), _) => "draining",
             (Some(_), None, _) => "running",
-            (None, _, _) if self.on_job => "running",
+            (None, _, _) if self.on_job || self.finishing => "running",
             (None, _, false) => "starting",
             (None, _, true) => "idle",
         }
@@ -853,6 +862,9 @@ struct Inner {
     /// engine. Kept so a failed or abandoned hand-off can put the run back in
     /// line instead of leaving it dequeued with its resources held.
     handoff: HashMap<i64, QueuedRun>,
+    /// Runs whose end is being reported by their own engine right now: that
+    /// engine is past the body, so `run_finished` leaves it idle, not finishing.
+    engine_ending: std::collections::HashSet<i64>,
     /// Engine processes that left the pool and are not reaped yet.
     retiring: Vec<Retiring>,
     /// Evictions and yields per module in the current minute.
@@ -972,7 +984,7 @@ impl Inner {
                 continue;
             }
             k.have += 1;
-            if e.current_run.is_some() {
+            if e.current_run.is_some() || e.finishing {
                 if e.holds_processor {
                     k.busy_held += 1;
                 } else {
@@ -1055,7 +1067,7 @@ impl Inner {
             .values()
             .filter(|e| {
                 e.location == Location::Local
-                    && ((e.current_run.is_some() && e.holds_processor) || e.on_job)
+                    && (((e.current_run.is_some() || e.finishing) && e.holds_processor) || e.on_job)
             })
             .count()
     }
@@ -1124,6 +1136,13 @@ pub struct Supervisor {
     pub spawn_backoff: SpawnBackoff,
     /// How long a retired engine may take to exit before it is killed.
     retire_grace: Duration,
+    /// Runs whose engine asked for work again while the server still had the
+    /// run on it: the engine let go without the run ending here. The work
+    /// handler drains this to end a run that was being cancelled.
+    returned: Mutex<Vec<i64>>,
+    /// Whether `returned` holds anything, so a poll with nothing to report
+    /// takes no extra lock.
+    has_returned: std::sync::atomic::AtomicBool,
 }
 
 /// How long a module's mtime is trusted before it is read again: an edit is
@@ -1234,7 +1253,69 @@ impl Supervisor {
             counters: PoolCounters::default(),
             spawn_backoff: SpawnBackoff::default(),
             retire_grace: RETIRE_GRACE,
+            returned: Mutex::new(Vec::new()),
+            has_returned: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    fn note_returned(&self, run_id: i64) {
+        self.returned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(run_id);
+        self.has_returned.store(true, Ordering::Release);
+    }
+
+    /// Runs engines let go of without the run ending on the server, since the
+    /// last call. Lock-free when there are none.
+    pub fn take_returned(&self) -> Vec<i64> {
+        if !self.has_returned.swap(false, Ordering::AcqRel) {
+            return Vec::new();
+        }
+        std::mem::take(&mut *self.returned.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// The engine executing `run_id` is about to report its end (a transition
+    /// under its lease). Call before the transition; `run_finished` then leaves
+    /// that engine idle at once. Pair with [`Self::engine_reported_end`].
+    pub fn engine_is_ending(&self, run_id: i64) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .engine_ending
+            .insert(run_id);
+    }
+
+    /// After the engine's own end-of-run transition, accepted or not: clears
+    /// the mark, and frees an engine `run_finished` had already marked
+    /// finishing for this run.
+    pub fn engine_reported_end(&self, run_id: i64) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut freed = false;
+        inner.engine_ending.remove(&run_id);
+        for e in inner.engines.values_mut() {
+            if e.finishing && e.last_run == Some(run_id) {
+                e.finishing = false;
+                e.holds_processor = true;
+                freed = true;
+            }
+        }
+        drop(inner);
+        if freed {
+            self.notify.notify_waiters();
+        }
+    }
+
+    /// Whether an engine holds `run_id` or is being handed it. Authoritative
+    /// for a cancel: a run not in the queue and not held has no engine and
+    /// cannot get one.
+    pub fn run_is_held(&self, run_id: i64) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.handoff.contains_key(&run_id)
+            || inner
+                .engines
+                .values()
+                .any(|e| e.current_run == Some(run_id))
     }
 
     /// Retire `engine_id` and tell it to exit for `reason`: counted, logged at
@@ -2343,8 +2424,12 @@ impl Supervisor {
         engine.last_seen = Instant::now();
         engine.pid = Some(pid);
         engine.polled = true;
-        if engine.current_run.take().is_some() {
+        let returned = engine.current_run.take();
+        if returned.is_some() || std::mem::take(&mut engine.finishing) {
             engine.idle_since = Instant::now();
+        }
+        if let Some(run_id) = returned {
+            self.note_returned(run_id);
         }
         engine.run_since = None;
         engine.drained_at = None;
@@ -2464,10 +2549,20 @@ impl Supervisor {
         engine.pid = Some(pid);
         engine.polled = true;
         // Asking again means a run or job it had is over.
-        if engine.current_run.take().is_some() || std::mem::take(&mut engine.on_job) {
+        let returned = engine.current_run.take();
+        let was_busy = returned.is_some()
+            || std::mem::take(&mut engine.on_job)
+            || std::mem::take(&mut engine.finishing);
+        if was_busy {
             engine.idle_since = Instant::now();
+            // This poll is what frees its processor: engines parked waiting
+            // for one were last woken when the run ended, before it was free.
+            self.notify.notify_waiters();
         }
         engine.holds_processor = true;
+        if let Some(run_id) = returned {
+            self.note_returned(run_id);
+        }
         engine.run_since = None;
         engine.drained_at = None;
         let stale = match (engine.module_mtime, mtime) {
@@ -2634,12 +2729,21 @@ impl Supervisor {
     pub fn run_finished(&self, run_id: i64) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.handoff.remove(&run_id);
+        // Ended by its own engine: that engine is past the body and idle now.
+        let by_engine = inner.engine_ending.remove(&run_id);
         for e in inner.engines.values_mut() {
             if e.current_run == Some(run_id) {
                 e.current_run = None;
                 e.runs_done += 1;
                 e.idle_since = Instant::now();
-                e.holds_processor = true;
+                // Otherwise the server's books say the run is over while the
+                // engine may still be executing it: it is busy, and holds its
+                // processor, until it asks for work again.
+                e.finishing = !by_engine;
+                if by_engine {
+                    e.holds_processor = true;
+                }
+                e.last_run = Some(run_id);
                 if e.key.isolated {
                     e.request_exit(ExitReason::MaxRuns);
                 }
@@ -2822,10 +2926,7 @@ impl Supervisor {
                 polled: e.polled,
                 host: inner.host_name(e.location),
                 slot: e.slot,
-                idle_secs: e
-                    .current_run
-                    .is_none()
-                    .then(|| e.idle_since.elapsed().as_secs()),
+                idle_secs: (!e.is_busy()).then(|| e.idle_since.elapsed().as_secs()),
                 exit_reason: e.exit_requested.then_some(e.exit_reason).flatten(),
                 holds_processor: e.holds_processor,
             })
@@ -3147,6 +3248,16 @@ fn supervise_once(state: &Arc<AppState>) {
                     .index
                     .update(active.id, |r| r.terminated_at = Some(Instant::now()));
             }
+            continue;
+        }
+        // Signal an engine only while it still holds this run. One that has
+        // asked for work again may be executing another run by now.
+        if sup.engine_for_run(active.id).is_none() {
+            let _ = state.transition_run(
+                active.id,
+                State::new(StateType::Cancelled).with_message("cancelled"),
+                false,
+            );
             continue;
         }
         if elapsed > sup.cancel_grace * 2 {
@@ -5315,6 +5426,11 @@ mod warm_engine_tests {
         assert_eq!(s.inner.lock().unwrap().engines.len(), 4, "nobody exits");
         assert_eq!(s.counters.exited(ExitReason::Yielded), 0);
         s.run_finished(1);
+        assert!(
+            matches!(decide(&s, "c", "c"), WorkDecision::Wait),
+            "a's processor is its own until a asks for work again"
+        );
+        assert!(matches!(decide(&s, "a", "a"), WorkDecision::Wait));
         assert_eq!(
             run_of(decide(&s, "c", "c")),
             Some(3),
@@ -5382,6 +5498,10 @@ mod warm_engine_tests {
         });
         assert!(matches!(decide(&s, "hooks", "a"), WorkDecision::Wait));
         s.run_finished(1);
+        assert!(
+            matches!(decide(&s, "busy", "etl"), WorkDecision::Wait),
+            "back from its run"
+        );
         assert!(matches!(decide(&s, "hooks", "a"), WorkDecision::Job(_)));
     }
 
@@ -5619,6 +5739,189 @@ mod warm_engine_tests {
             s.enqueue(queued(i, "etl", i));
         }
         assert_eq!(pending(&s), vec![("etl".to_string(), 4)]);
+    }
+
+    /// An engine whose run ended on the server is busy until it asks for
+    /// work: not available to dispatch, not evictable, and its processor is
+    /// held. Another engine is started for a queued run of its module.
+    #[test]
+    fn an_engine_is_busy_until_it_asks_for_work_again() {
+        if cpu_count() < 2 {
+            return;
+        }
+        let s = sup_with(json!({"max_engines": 2, "warm_engines": 4}));
+        insert(&s, served("a", "etl", 0));
+        s.enqueue(queued(1, "etl", 1));
+        assert_eq!(run_of(decide(&s, "a", "etl")), Some(1));
+        // Ended by the server (a cancel, say); the engine has not come back.
+        s.run_finished(1);
+        {
+            let inner = s.inner.lock().unwrap();
+            let e = &inner.engines["a"];
+            assert!(e.finishing && e.is_busy() && e.status() == "running");
+            assert_eq!(inner.processors_busy(), 1);
+            assert!(!inner.idle_engine_keys().contains(&key("etl")));
+            assert_eq!(inner.eviction_victim(&key("other")), None);
+        }
+        assert_eq!(
+            s.engines_snapshot()[0].idle_secs,
+            None,
+            "not listed as idle"
+        );
+        s.enqueue(queued(2, "etl", 2));
+        assert_eq!(
+            plan(&s),
+            vec!["etl"],
+            "another engine, since this one is not back"
+        );
+        // It asks for work: idle again, and takes the run itself.
+        assert_eq!(run_of(decide(&s, "a", "etl")), Some(2));
+        assert!(!s.inner.lock().unwrap().engines["a"].finishing);
+    }
+
+    /// The cancellation escalation leaves alone a process that no longer holds
+    /// the run being cancelled: the engine has moved on, and may be executing
+    /// another run. The run itself is ended.
+    #[cfg(unix)]
+    #[test]
+    fn an_engine_that_let_go_is_not_terminated_for_the_old_run() {
+        use crate::api::flows::list_flows_tests::state_with_flows;
+        let dir = tempfile::TempDir::new().unwrap();
+        let state = state_with_flows(&dir, &[("p", "etl", None, None)]);
+        let flow = state.store.list_flows(None).unwrap().remove(0);
+        let (id, _) = state
+            .store
+            .create_run_full(cereyan_store::CreateRun {
+                flow_id: flow.id,
+                name: "old".into(),
+                parameters: "{}".into(),
+                tags: "[]".into(),
+                created_by: "test".into(),
+                initial_state: Some(State::new(StateType::Scheduled)),
+                ..Default::default()
+            })
+            .unwrap();
+        for next in [
+            StateType::Pending,
+            StateType::Running,
+            StateType::Cancelling,
+        ] {
+            state.transition_run(id, State::new(next), false).unwrap();
+        }
+        // The engine that ran it: alive, and no longer holding the run.
+        let mut engine = Command::new("sleep").arg("60").spawn().unwrap();
+        let pid = engine.id();
+        state.index.update(id, |r| {
+            r.engine_pid = Some(pid);
+            r.cancel_requested = true;
+            r.cancelling_since = Some(Instant::now() - state.supervisor.cancel_grace * 3);
+        });
+        assert!(state.supervisor.engine_for_run(id).is_none());
+        supervise_once(&state);
+        let run = state.store.get_run(id).unwrap().unwrap();
+        assert_eq!(run.state.state_type, StateType::Cancelled);
+        assert_ne!(run.state.message.as_deref(), Some("killed"));
+        assert!(
+            process::is_alive(pid),
+            "the engine was signalled for a run it let go of"
+        );
+        assert!(matches!(engine.try_wait(), Ok(None)), "still running");
+        let _ = engine.kill();
+        let _ = engine.wait();
+    }
+
+    /// When the engine itself reports the run's end it is past the body: its
+    /// processor is free at once, without waiting for its next poll.
+    #[test]
+    fn an_engine_that_reports_the_end_is_idle_at_once() {
+        let s = sup_with(json!({"max_engines": 1, "warm_engines": 2}));
+        insert(&s, served("a", "etl", 0));
+        insert(&s, served("b", "report", 0));
+        s.enqueue(queued(1, "etl", 1));
+        s.enqueue(queued(2, "report", 2));
+        assert_eq!(run_of(decide(&s, "a", "etl")), Some(1));
+        s.run_finished(1);
+        assert!(
+            matches!(decide(&s, "b", "report"), WorkDecision::Wait),
+            "still a's"
+        );
+        s.engine_reported_end(1);
+        assert!(!s.inner.lock().unwrap().engines["a"].is_busy());
+        assert_eq!(run_of(decide(&s, "b", "report")), Some(2));
+        // Reporting the end of some other run changes nothing.
+        s.run_finished(2);
+        s.engine_reported_end(99);
+        assert!(s.inner.lock().unwrap().engines["b"].finishing);
+    }
+
+    /// The usual completion: the engine's own report ends the run, and its
+    /// processor is free in that same step, with nothing left over.
+    #[test]
+    fn a_run_ended_by_its_own_engine_frees_the_processor_in_one_step() {
+        let s = sup_with(json!({"max_engines": 1, "warm_engines": 2}));
+        insert(&s, served("a", "etl", 0));
+        insert(&s, served("b", "report", 0));
+        s.enqueue(queued(1, "etl", 1));
+        s.enqueue(queued(2, "report", 2));
+        assert_eq!(run_of(decide(&s, "a", "etl")), Some(1));
+        s.engine_is_ending(1);
+        s.run_finished(1);
+        assert!(!s.inner.lock().unwrap().engines["a"].is_busy());
+        assert_eq!(run_of(decide(&s, "b", "report")), Some(2));
+        s.engine_reported_end(1);
+        assert!(s.inner.lock().unwrap().engine_ending.is_empty());
+    }
+
+    /// A normal completion: the engine reports and polls; no extra engine.
+    #[test]
+    fn a_normal_completion_starts_no_extra_engine() {
+        let s = sup_with(json!({"max_engines": 1, "warm_engines": 4}));
+        insert(&s, served("a", "etl", 0));
+        s.enqueue(queued(1, "etl", 1));
+        s.enqueue(queued(2, "etl", 2));
+        assert_eq!(run_of(decide(&s, "a", "etl")), Some(1));
+        s.run_finished(1);
+        assert!(
+            plan(&s).is_empty(),
+            "one processor: the engine on its way back is enough"
+        );
+        assert_eq!(run_of(decide(&s, "a", "etl")), Some(2));
+    }
+
+    /// A run an engine holds, or is being handed, is held; one in line is not.
+    #[test]
+    fn a_run_is_held_from_the_moment_it_is_taken() {
+        let s = sup_with(json!({"max_engines": 1, "warm_engines": 2}));
+        insert(&s, served("a", "etl", 0));
+        s.enqueue(queued(1, "etl", 1));
+        s.enqueue(queued(2, "etl", 2));
+        assert!(!s.run_is_held(1) && !s.run_is_held(2), "both in line");
+        assert_eq!(run_of(decide(&s, "a", "etl")), Some(1));
+        assert!(s.run_is_held(1), "taken: in hand-off and on its engine");
+        assert!(!s.dequeue(1), "no longer in line");
+        assert!(s.dequeue(2), "still in line: a cancel takes it out");
+        assert!(!s.run_is_held(2));
+        s.handoff_done(1);
+        assert!(s.run_is_held(1), "executing");
+        s.run_finished(1);
+        assert!(!s.run_is_held(1));
+    }
+
+    /// An engine that asks for work while the server still has a run on it
+    /// has let go of that run; the work handler is told which, once.
+    #[test]
+    fn a_poll_reports_the_run_the_engine_let_go_of() {
+        let s = sup_with(json!({"max_engines": 1, "warm_engines": 2}));
+        insert(&s, served("a", "etl", 0));
+        s.enqueue(queued(1, "etl", 1));
+        assert_eq!(run_of(decide(&s, "a", "etl")), Some(1));
+        s.handoff_done(1);
+        assert!(s.take_returned().is_empty());
+        // It comes back without the run having ended here.
+        assert!(matches!(decide(&s, "a", "etl"), WorkDecision::Wait));
+        assert_eq!(s.take_returned(), vec![1]);
+        assert!(s.take_returned().is_empty(), "reported once");
+        assert!(!s.run_is_held(1));
     }
 
     #[test]

@@ -340,7 +340,27 @@ class ServerProcess:
             elif run["state"]["type"] in ("Completed", "Failed", "Cancelled", "Crashed"):
                 return run
             time.sleep(0.05)
-        raise AssertionError(f"run {run_id} did not reach the expected state in time: {run['state']}\n{self.read_log()}")
+        raise AssertionError(
+            f"run {run_id} did not reach the expected state in time: {run['state']}\n"
+            f"{self.diagnostics()}\n{self.read_log()}"
+        )
+
+    def diagnostics(self) -> str:
+        """What the server knows of its engines and its line, for a timeout message.
+
+        Best effort: a server that cannot answer yields a note, never an error.
+        """
+        out = []
+        for label, path in (("engines", "/api/engines"), ("queue", "/api/queue")):
+            try:
+                data = self.client._request("GET", path)
+                if label == "queue":
+                    data = {"processors": {k: v for k, v in data.get("processors", {}).items() if k != "items"},
+                            "in_line": data.get("in_line", [])[:10]}
+                out.append(f"{label}: {json.dumps(data, default=str)[:2000]}")
+            except Exception as exc:  # noqa: BLE001 - diagnostics must not mask the timeout
+                out.append(f"{label}: unavailable ({exc})")
+        return "\n".join(out)
 
 
 def kill_engines_of(client: Client) -> None:
