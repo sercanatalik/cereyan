@@ -4594,7 +4594,8 @@ mod lifecycle_tests {
     #[test]
     fn no_engine_is_removed_without_retire() {
         let src = include_str!("supervisor.rs");
-        let body = &src[..src.find("#[cfg(test)]\nmod tests {").expect("test module")];
+        // Line-ending agnostic: a Windows checkout has CRLF.
+        let body = &src[..src.find("\nmod tests {").expect("test module")];
         let mut current_fn = "";
         let mut offenders = Vec::new();
         for (n, line) in body.lines().enumerate() {

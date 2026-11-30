@@ -172,13 +172,18 @@ def test_an_engine_killed_after_a_timeout_is_reaped(isolated_home, tmp_path):
         rid = srv.client.run("immortal", project="hang")["id"]
         r = srv.wait_run(rid, timeout=30, until=lambda r: r["state"]["name"] == "TimedOut")
         pid = r.get("engine_pid")
-        # The timeout terminates, waits 3 s, kills, then forgets the engine.
-        time.sleep(5)
-        assert_no_zombies(srv)
+        # The timeout terminates, waits 3 s, kills, then forgets the engine, which the next
+        # sweep reaps. Wait for that rather than a fixed time: CI runners can be slow.
         if pid:
             from server_helpers import is_alive
 
-            assert not is_alive(pid), "the killed engine was left a zombie"
+            deadline = time.time() + 30
+            while is_alive(pid) and time.time() < deadline:
+                time.sleep(0.2)
+            # A zombie still answers is_alive; ps tells the two apart.
+            assert pid not in zombie_children(srv.proc.pid), "the killed engine was left a zombie"
+            assert not is_alive(pid), "the engine was not killed within 30 s of its timeout"
+        assert_no_zombies(srv)
     finally:
         srv.stop()
 
