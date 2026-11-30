@@ -1984,6 +1984,11 @@ export interface components {
             /** Format: int64 */
             next_cursor?: number | null;
         };
+        /**
+         * @description Why an engine was told to exit. Sent to the engine with `exit` and logged.
+         * @enum {string}
+         */
+        ExitReason: "evicted" | "max_runs" | "stale_module" | "over_capacity" | "yielded" | "worker_offline" | "shutdown" | "resetting";
         /** @description An armed expectation of a proactive rule. */
         Expectation: {
             armed_at: components["schemas"]["i64"];
@@ -3629,6 +3634,7 @@ export interface components {
         };
         WorkResponse: {
             exit?: boolean;
+            reason?: null | components["schemas"]["ExitReason"];
             run?: null | components["schemas"]["WorkItem"];
         };
     };
@@ -4626,6 +4632,13 @@ export interface operations {
         responses: {
             /** @description Server is up */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Server is up but cannot start engines; the body names the reason */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

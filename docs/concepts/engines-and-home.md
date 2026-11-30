@@ -46,6 +46,16 @@ db.sqlite                              └── supervisor ──▶ engine pro
 
 Every run the server starts waits in one queue, whatever made it: a schedule, a rule, the API, an agent, a backfill. A free engine takes the first run in line that can start, ordered by priority and then by how long it has waited. A run blocked by a resource or a cap is passed by later runs that can start, and the Queue page says so. When the first run that can start belongs to a module with no free engine and the pool is full, a free engine of another module exits to make room rather than take a later run of its own module, so a deep backfill of one module cannot hold up another.
 
+When more modules have runs waiting than there are processors, the server keeps the pool turning over without wasting starts:
+
+- It starts engines in the same order: the module whose run stands first in line gets the free processor.
+- A new engine has paid for its Python start and the import of its module, so it runs a run of its own module before it can give up its processor, and it is never chosen to make room for another module.
+- When a processor has to be freed, the engine that has been idle longest is asked to exit, at most one per pass.
+- Every engine that leaves the pool is waited on, so none is left behind as a zombie process. One that has not exited 10 seconds after leaving is killed, unless it asked for work again because the instruction to exit never reached it.
+- If engine processes cannot be started, for example because the machine has hit its process limit, the server waits before trying again, doubling the wait up to a minute, and `GET /api/health` reports the server unhealthy until a start succeeds, or for two minutes after the last failure once nothing is left to start.
+
+Each module needs its own engine, and a long-running flow holds one for as long as its run lasts, so a pool smaller than the number of modules with work trades throughput for starts. Set `CEREYAN_LOG=debug` to log every engine exit with its reason (`evicted`, `yielded`, `max_runs`, `stale_module`, `over_capacity`, `worker_offline`, `shutdown`, `resetting`). A module whose engines give up their processor more than 10 times in a minute is logged without it.
+
 The Queue page shows the pool as **processors**: add or remove them there, or with `PATCH /api/settings {"max_engines": n}`. The change applies at once and is written to `[server] max_engines`. Removing a busy processor never interrupts its run: it is marked *draining*, finishes the run, then exits. The count cannot go above the machine's CPU count, so work that mostly waits on the network gets its parallelism from concurrent tasks inside a run rather than from more processors. A new server starts with one processor; `--max-engines`, `[server] max_engines`, or the Queue page raise it.
 
 ![The Queue page: a Processors card showing four idle processors of 14 CPUs with add and remove buttons and a CPU gauge, an empty In line table, and three runs for later under Joining the line](../images/queue.png)

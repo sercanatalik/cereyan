@@ -227,6 +227,11 @@ def main(argv: list[str] | None = None) -> int:
                 time.sleep(1.0)
                 continue
             if response.get("exit"):
+                if os.environ.get("CEREYAN_LOG", "").lower() == "debug":
+                    print(
+                        f"cereyan engine {args.engine_id} ({args.module}): exiting: {response.get('reason') or 'unspecified'}",
+                        file=sys.stderr,
+                    )
                 break
             work = response.get("run")
             if not work:

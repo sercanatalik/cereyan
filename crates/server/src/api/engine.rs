@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use super::error::{ApiError, ApiResult};
 use crate::state::AppState;
-use crate::supervisor::{EngineKey, WorkDecision, WorkItem};
+use crate::supervisor::{EngineKey, ExitReason, WorkDecision, WorkItem};
 use serde_json::json;
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -36,6 +36,9 @@ pub struct WorkResponse {
     pub run: Option<WorkItem>,
     #[serde(default)]
     pub exit: bool,
+    /// Why the engine is told to exit; present only when `exit` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ExitReason>,
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -282,9 +285,16 @@ pub async fn work(
             // The server is stopping or resetting its database: tell the engine to
             // exit rather than to keep asking.
             // begin_shutdown wakes every parked long-poll so each one lands here.
+            let reason = if state.is_resetting() {
+                ExitReason::Resetting
+            } else {
+                ExitReason::Shutdown
+            };
+            state.supervisor.counters.record_exit(reason);
             return Ok(Json(WorkResponse {
                 run: None,
                 exit: true,
+                reason: Some(reason),
             }));
         }
         // Register for the wake-up before looking for work. `notify_waiters`
@@ -316,10 +326,11 @@ pub async fn work(
             .map_err(|e| ApiError::Internal(e.to_string()))?
         };
         match decision {
-            WorkDecision::Exit => {
+            WorkDecision::Exit(reason) => {
                 return Ok(Json(WorkResponse {
                     run: None,
                     exit: true,
+                    reason: Some(reason),
                 }))
             }
             WorkDecision::Job(payload) => match build_job_item(&state, payload).await? {
@@ -327,6 +338,7 @@ pub async fn work(
                     return Ok(Json(WorkResponse {
                         run: Some(item),
                         exit: false,
+                        reason: None,
                     }))
                 }
                 None => continue,
@@ -360,6 +372,7 @@ pub async fn work(
                         return Ok(Json(WorkResponse {
                             run: Some(item),
                             exit: false,
+                            reason: None,
                         }));
                     }
                     None => {
@@ -375,13 +388,14 @@ pub async fn work(
                     return Ok(Json(WorkResponse {
                         run: None,
                         exit: false,
+                        reason: None,
                     }));
                 }
                 let mut shutdown = state.shutdown.clone();
                 tokio::select! {
                     _ = tokio::time::timeout_at(deadline, notified) => {}
                     _ = shutdown.changed() => {
-                        return Ok(Json(WorkResponse { run: None, exit: false }));
+                        return Ok(Json(WorkResponse { run: None, exit: false, reason: None }));
                     }
                 }
             }

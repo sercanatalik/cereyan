@@ -27,6 +27,7 @@ pub mod workers;
 use std::sync::Arc;
 
 use axum::extract::State;
+use axum::http::StatusCode;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::Serialize;
@@ -64,9 +65,25 @@ pub struct ServerInfo {
     pub features: serde_json::Map<String, serde_json::Value>,
 }
 
-#[utoipa::path(get, path = "/api/health", responses((status = 200, description = "Server is up")))]
-async fn health() -> Json<serde_json::Value> {
-    Json(serde_json::json!({"ok": true}))
+#[utoipa::path(get, path = "/api/health", responses(
+    (status = 200, description = "Server is up"),
+    (status = 503, description = "Server is up but cannot start engines; the body names the reason")
+))]
+async fn health(State(state): State<Arc<AppState>>) -> (StatusCode, Json<serde_json::Value>) {
+    // Atomics only: a liveness probe never waits on the supervisor.
+    let backoff = &state.supervisor.spawn_backoff;
+    if backoff.unhealthy() {
+        let failures = backoff.consecutive_failures();
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "ok": false,
+                "reason": "engine_spawn_failing",
+                "consecutive_failures": failures,
+            })),
+        );
+    }
+    (StatusCode::OK, Json(serde_json::json!({"ok": true})))
 }
 
 #[utoipa::path(get, path = "/api/server", responses((status = 200, body = ServerInfo)))]
@@ -268,6 +285,7 @@ async fn server_info(State(state): State<Arc<AppState>>) -> Json<ServerInfo> {
         engine::HeartbeatRequest,
         engine::FailedRequest,
         crate::supervisor::WorkItem,
+        crate::supervisor::ExitReason,
         error::ErrorBody,
         runs::RunGraph,
         runs::RunChain,
@@ -568,4 +586,69 @@ pub fn router(state: Arc<AppState>) -> Router {
             crate::guard::check,
         ))
         .with_state(state)
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn state(dir: &TempDir) -> Arc<AppState> {
+        let home = dir.path().join("home");
+        let store = Arc::new(cereyan_store::Store::open(&home).unwrap());
+        let config: crate::ServeConfig =
+            serde_json::from_value(serde_json::json!({"home": home.to_string_lossy()})).unwrap();
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        Arc::new(
+            AppState::new(
+                config,
+                store,
+                None,
+                None,
+                "127.0.0.1:0".parse().unwrap(),
+                rx,
+            )
+            .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn health_is_ok_until_engine_starts_keep_failing() {
+        let dir = TempDir::new().unwrap();
+        let st = state(&dir);
+        let (code, Json(body)) = health(State(st.clone())).await;
+        assert_eq!(
+            (code, body),
+            (StatusCode::OK, serde_json::json!({"ok": true}))
+        );
+        let backoff = &st.supervisor.spawn_backoff;
+        for _ in 1..crate::supervisor::SPAWN_UNHEALTHY_AFTER {
+            backoff.failed();
+        }
+        let (code, _) = health(State(st.clone())).await;
+        assert_eq!(code, StatusCode::OK, "below the threshold");
+        backoff.failed();
+        let (code, Json(body)) = health(State(st.clone())).await;
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["reason"], "engine_spawn_failing");
+        assert_eq!(body["consecutive_failures"], 3);
+        backoff.succeeded();
+        let (code, _) = health(State(st)).await;
+        assert_eq!(code, StatusCode::OK, "one successful start recovers");
+    }
+
+    /// The handler must not take the supervisor lock: a probe answers while
+    /// another thread holds it.
+    #[tokio::test]
+    async fn health_answers_while_the_supervisor_is_busy() {
+        let dir = TempDir::new().unwrap();
+        let st = state(&dir);
+        let held = st.supervisor.hold_lock_for_test();
+        let answer =
+            tokio::time::timeout(std::time::Duration::from_secs(2), health(State(st.clone())))
+                .await;
+        drop(held);
+        assert!(answer.is_ok(), "health waited on the supervisor lock");
+    }
 }

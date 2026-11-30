@@ -122,5 +122,52 @@ fn bench_remote_take_work(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_take_work, bench_remote_take_work);
+/// The poll path alone: 5k blocked runs ahead, then only the polling engine's
+/// own module, so every version of the dispatch rules takes a run on every
+/// poll. `take_work` above mixes in the head-of-line rule, whose outcome (exit
+/// or run) depends on those rules, so it cannot compare two versions.
+fn bench_take_work_own_module(c: &mut Criterion) {
+    let config: ServeConfig = serde_json::from_value(serde_json::json!({
+        "home": std::env::temp_dir(),
+        "max_engines": 4,
+    }))
+    .unwrap();
+    let sup = Supervisor::new(&config);
+    sup.set_total("backfill:1", 0.0);
+    let run = |i: i64, blocked: bool| QueuedRun {
+        run_id: i,
+        key: key("etl"),
+        priority: 0,
+        order: i,
+        needs: if blocked {
+            vec![("backfill:1".into(), 1.0)]
+        } else {
+            Vec::new()
+        },
+        not_before: None,
+        flow_id: 1,
+        remote_ok: true,
+        prefer_worker: None,
+        prefer_until: 0,
+    };
+    sup.enqueue_many((0..10_000i64).map(|i| run(i, i < 5_000)).collect());
+    let k = key("etl");
+    let mut next = 10_000i64;
+    c.bench_function("take_work 10k queued, own module, 5k blocked", |b| {
+        b.iter(|| {
+            if let WorkDecision::Run(id) = sup.take_work("bench", 1, &k, "") {
+                sup.run_finished(id);
+                sup.enqueue(run(next, false));
+                next += 1;
+            }
+        })
+    });
+}
+
+criterion_group!(
+    benches,
+    bench_take_work,
+    bench_remote_take_work,
+    bench_take_work_own_module
+);
 criterion_main!(benches);

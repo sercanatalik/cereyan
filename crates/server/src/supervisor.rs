@@ -5,8 +5,8 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use cereyan_core::{EventName, Flow, Run, State, StateType};
@@ -131,7 +131,248 @@ pub struct Engine {
     pub location: Location,
     /// The processor slot on its host, from 1.
     pub slot: usize,
+    /// Why `exit_requested` was set, reported to the engine when it polls.
+    pub exit_reason: Option<ExitReason>,
+    /// When the engine last became idle: its start, or the end of its last run.
+    /// The eviction victim is the one idle longest.
+    pub idle_since: Instant,
 }
+
+/// Why an engine was told to exit. Sent to the engine with `exit` and logged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ExitReason {
+    /// Its processor was taken for another module's run.
+    Evicted,
+    /// It served `engine_max_runs` runs (or its one run, when isolated).
+    MaxRuns,
+    /// Its module changed on disk.
+    StaleModule,
+    /// The pool shrank, or an adopted engine is over the cap.
+    OverCapacity,
+    /// It gave up its processor to an earlier run of another module.
+    Yielded,
+    /// Its worker is draining or offline.
+    WorkerOffline,
+    /// The server is stopping.
+    Shutdown,
+    /// The server is resetting its database.
+    Resetting,
+}
+
+impl ExitReason {
+    pub const ALL: [ExitReason; 8] = [
+        ExitReason::Evicted,
+        ExitReason::MaxRuns,
+        ExitReason::StaleModule,
+        ExitReason::OverCapacity,
+        ExitReason::Yielded,
+        ExitReason::WorkerOffline,
+        ExitReason::Shutdown,
+        ExitReason::Resetting,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExitReason::Evicted => "evicted",
+            ExitReason::MaxRuns => "max_runs",
+            ExitReason::StaleModule => "stale_module",
+            ExitReason::OverCapacity => "over_capacity",
+            ExitReason::Yielded => "yielded",
+            ExitReason::WorkerOffline => "worker_offline",
+            ExitReason::Shutdown => "shutdown",
+            ExitReason::Resetting => "resetting",
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    /// Exits that mean the pool is short of processors.
+    fn is_churn(self) -> bool {
+        matches!(self, ExitReason::Evicted | ExitReason::Yielded)
+    }
+}
+
+/// Whether `CEREYAN_LOG=debug` was set when the server started. Read once, so
+/// a disabled debug line costs one branch.
+pub fn debug_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("CEREYAN_LOG")
+            .map(|v| v.eq_ignore_ascii_case("debug"))
+            .unwrap_or(false)
+    })
+}
+
+/// How long an engine that left the pool may take to exit before it is killed.
+pub const RETIRE_GRACE: Duration = Duration::from_secs(10);
+
+/// An engine process that left the pool and has not been reaped yet. Dropping
+/// a `Child` neither kills nor reaps it, so every owned child ends up here
+/// until `sweep` has collected its exit status.
+#[derive(Debug)]
+struct Retiring {
+    id: String,
+    child: Child,
+    since: Instant,
+}
+
+/// Pool counters, kept outside `inner` so updating them never contends for
+/// the supervisor lock.
+#[derive(Default)]
+pub struct PoolCounters {
+    pub spawned: AtomicU64,
+    pub spawn_failed: AtomicU64,
+    exited: [AtomicU64; ExitReason::ALL.len()],
+    /// Retired engine processes whose exit status was collected.
+    pub reaped: AtomicU64,
+    /// Retired engine processes killed after `RETIRE_GRACE`.
+    pub killed: AtomicU64,
+}
+
+impl PoolCounters {
+    pub fn record_exit(&self, reason: ExitReason) {
+        self.exited[reason.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn exited(&self, reason: ExitReason) -> u64 {
+        self.exited[reason.index()].load(Ordering::Relaxed)
+    }
+}
+
+/// Consecutive failures to start an engine and when the next attempt may be
+/// made. Atomics only: `/api/health` reads it without taking any lock.
+pub struct SpawnBackoff {
+    origin: Instant,
+    failures: AtomicU32,
+    /// Milliseconds since `origin` before which no spawn is attempted.
+    next_at_ms: AtomicU64,
+    /// Milliseconds since `origin` of the last failed start.
+    last_failure_ms: AtomicU64,
+}
+
+/// The longest wait between attempts to start an engine.
+pub const SPAWN_BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// Consecutive start failures from which `/api/health` reports the server unhealthy.
+pub const SPAWN_UNHEALTHY_AFTER: u32 = 3;
+/// How long after the last failed start the server stays unhealthy without a
+/// new attempt: two of the longest waits, so a server still trying keeps
+/// failing within it.
+pub const SPAWN_UNHEALTHY_FOR: Duration = Duration::from_secs(2 * SPAWN_BACKOFF_MAX.as_secs());
+
+impl Default for SpawnBackoff {
+    fn default() -> Self {
+        SpawnBackoff {
+            origin: Instant::now(),
+            failures: AtomicU32::new(0),
+            next_at_ms: AtomicU64::new(0),
+            last_failure_ms: AtomicU64::new(0),
+        }
+    }
+}
+
+impl SpawnBackoff {
+    fn now_ms(&self) -> u64 {
+        self.origin.elapsed().as_millis() as u64
+    }
+
+    /// Whether spawning must wait.
+    pub fn blocked(&self) -> bool {
+        self.blocked_at(self.now_ms())
+    }
+
+    fn blocked_at(&self, now_ms: u64) -> bool {
+        now_ms < self.next_at_ms.load(Ordering::Relaxed)
+    }
+
+    /// Record a failed start; returns the wait before the next attempt.
+    pub fn failed(&self) -> Duration {
+        self.failed_at(self.now_ms())
+    }
+
+    fn failed_at(&self, now_ms: u64) -> Duration {
+        let n = self
+            .failures
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        let wait = Duration::from_secs(1u64 << (n - 1).min(6)).min(SPAWN_BACKOFF_MAX);
+        self.next_at_ms
+            .store(now_ms + wait.as_millis() as u64, Ordering::Relaxed);
+        self.last_failure_ms.store(now_ms, Ordering::Relaxed);
+        wait
+    }
+
+    /// Whether `/api/health` should report the server unhealthy: several
+    /// starts in a row failed, the last of them recently. A server with nothing
+    /// left to start never retries, so without the time limit it would report
+    /// unhealthy forever after the cause had cleared.
+    pub fn unhealthy(&self) -> bool {
+        self.unhealthy_at(self.now_ms())
+    }
+
+    fn unhealthy_at(&self, now_ms: u64) -> bool {
+        self.consecutive_failures() >= SPAWN_UNHEALTHY_AFTER
+            && now_ms.saturating_sub(self.last_failure_ms.load(Ordering::Relaxed))
+                < SPAWN_UNHEALTHY_FOR.as_millis() as u64
+    }
+
+    /// Record a successful start: the next one may be attempted at once.
+    pub fn succeeded(&self) {
+        if self.failures.load(Ordering::Relaxed) != 0 {
+            self.failures.store(0, Ordering::Relaxed);
+            self.next_at_ms.store(0, Ordering::Relaxed);
+        }
+    }
+
+    pub fn consecutive_failures(&self) -> u32 {
+        self.failures.load(Ordering::Relaxed)
+    }
+}
+
+/// One module's evictions and yields in the current minute, for the churn line.
+struct Churn {
+    window_start: Instant,
+    count: u32,
+    logged: bool,
+}
+
+/// An engine to start: its id and key.
+type SpawnRequest = (String, EngineKey);
+/// Runs of a key the server cannot take now, offered to workers: the key,
+/// how many, and their flows.
+type SpillRequest = (EngineKey, usize, Vec<i64>);
+
+/// Queued runs of one module that could start, for `ensure_capacity`.
+#[derive(Debug)]
+struct Demand {
+    key: EngineKey,
+    pending: usize,
+    /// Flows of those runs that a worker may take.
+    remote_flows: Vec<i64>,
+}
+
+impl Demand {
+    fn new(key: EngineKey) -> Demand {
+        Demand {
+            key,
+            pending: 0,
+            remote_flows: Vec::new(),
+        }
+    }
+}
+
+/// The info line logged when one module churns.
+fn churn_line(module: &str, count: u32, max_engines: usize, modules_with_demand: usize) -> String {
+    format!(
+        "cereyan: engine churn: module {module} gave up its processor {count} times in the last minute; max_engines={max_engines}, modules with queued runs={modules_with_demand}"
+    )
+}
+
+/// More churn exits than this for one module within a minute is logged at info.
+const CHURN_LOG_THRESHOLD: u32 = 10;
+const CHURN_WINDOW: Duration = Duration::from_secs(60);
 
 impl Engine {
     fn new(
@@ -158,7 +399,15 @@ impl Engine {
             polled: false,
             location: Location::Local,
             slot: 0,
+            exit_reason: None,
+            idle_since: Instant::now(),
         }
+    }
+
+    /// Ask the engine to exit at its next poll, for `reason`.
+    fn request_exit(&mut self, reason: ExitReason) {
+        self.exit_requested = true;
+        self.exit_reason = Some(reason);
     }
 
     /// `starting`, `idle`, `running` or `draining`.
@@ -455,9 +704,90 @@ struct Inner {
     /// engine. Kept so a failed or abandoned hand-off can put the run back in
     /// line instead of leaving it dequeued with its resources held.
     handoff: HashMap<i64, QueuedRun>,
+    /// Engine processes that left the pool and are not reaped yet.
+    retiring: Vec<Retiring>,
+    /// Evictions and yields per module in the current minute.
+    churn: HashMap<String, Churn>,
 }
 
 impl Inner {
+    /// Take an engine out of the pool. Its process, when this server spawned
+    /// it, moves to `retiring` so `sweep` reaps it: every removal of a local
+    /// engine goes through here, never through `engines.remove` directly.
+    #[must_use]
+    fn retire(&mut self, engine_id: &str) -> Option<Engine> {
+        let mut engine = self.engines.remove(engine_id)?;
+        if let Some(child) = engine.child.take() {
+            self.retiring.push(Retiring {
+                id: engine.id.clone(),
+                child,
+                since: Instant::now(),
+            });
+        }
+        Some(engine)
+    }
+
+    /// Retire every engine matching `pred`.
+    fn retire_where(&mut self, pred: impl Fn(&Engine) -> bool) {
+        let ids: Vec<String> = self
+            .engines
+            .values()
+            .filter(|e| pred(e))
+            .map(|e| e.id.clone())
+            .collect();
+        for id in ids {
+            let _ = self.retire(&id);
+        }
+    }
+
+    /// Count a churn exit for `module`; returns the count when it first crosses
+    /// the threshold in the current minute, so the caller logs one line.
+    fn note_churn(&mut self, module: &str) -> Option<u32> {
+        let now = Instant::now();
+        let c = self.churn.entry(module.to_string()).or_insert(Churn {
+            window_start: now,
+            count: 0,
+            logged: false,
+        });
+        if now.duration_since(c.window_start) >= CHURN_WINDOW {
+            *c = Churn {
+                window_start: now,
+                count: 0,
+                logged: false,
+            };
+        }
+        c.count += 1;
+        if c.count > CHURN_LOG_THRESHOLD && !c.logged {
+            c.logged = true;
+            return Some(c.count);
+        }
+        None
+    }
+
+    /// Modules with at least one queued run.
+    fn modules_with_demand(&self) -> usize {
+        self.queue
+            .values()
+            .map(|q| &q.key)
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+    }
+
+    /// The local engine to evict for a run of `key`: idle, not already exiting,
+    /// past its first run, of another module, idle the longest.
+    fn eviction_victim(&self, key: &EngineKey) -> Option<String> {
+        self.engines
+            .values()
+            .filter(|e| {
+                e.location == Location::Local
+                    && e.key != *key
+                    && e.current_run.is_none()
+                    && !e.exit_requested
+                    && e.runs_done > 0
+            })
+            .min_by_key(|e| e.idle_since)
+            .map(|e| e.id.clone())
+    }
     fn push(&mut self, item: QueuedRun) {
         if self.positions.contains_key(&item.run_id) {
             return;
@@ -596,6 +926,10 @@ pub struct Supervisor {
     /// runs on every engine poll and every wake-up, so the stat is cached for
     /// `MTIME_TTL` and never taken under `inner`.
     mtimes: Mutex<HashMap<EngineKey, (Instant, Option<SystemTime>)>>,
+    pub counters: PoolCounters,
+    pub spawn_backoff: SpawnBackoff,
+    /// How long a retired engine may take to exit before it is killed.
+    retire_grace: Duration,
 }
 
 /// How long a module's mtime is trusted before it is read again: an edit is
@@ -689,7 +1023,40 @@ impl Supervisor {
             cancel_grace: Duration::from_secs(config.cancel_grace_secs.max(1)),
             heartbeat: Duration::from_secs(config.heartbeat_secs.max(1)),
             mtimes: Mutex::new(HashMap::new()),
+            counters: PoolCounters::default(),
+            spawn_backoff: SpawnBackoff::default(),
+            retire_grace: RETIRE_GRACE,
         }
+    }
+
+    /// Retire `engine_id` and tell it to exit for `reason`: counted, logged at
+    /// debug, and for evictions and yields watched for churn. The caller holds
+    /// `inner`.
+    fn exit_engine(&self, inner: &mut Inner, engine_id: &str, reason: ExitReason) -> WorkDecision {
+        self.counters.record_exit(reason);
+        let module = inner.retire(engine_id).map(|e| e.key.module);
+        if let Some(module) = module {
+            if debug_enabled() {
+                eprintln!(
+                    "cereyan: engine {engine_id} ({module}) exits: {}",
+                    reason.as_str()
+                );
+            }
+            if reason.is_churn() {
+                if let Some(count) = inner.note_churn(&module) {
+                    eprintln!(
+                        "{}",
+                        churn_line(
+                            &module,
+                            count,
+                            self.max_engines(),
+                            inner.modules_with_demand()
+                        )
+                    );
+                }
+            }
+        }
+        WorkDecision::Exit(reason)
     }
 
     /// The module's mtime, read at most once per `MTIME_TTL` per key.
@@ -747,6 +1114,7 @@ impl Supervisor {
                 Some(e) => {
                     e.drained_at = None;
                     e.exit_requested = false;
+                    e.exit_reason = None;
                     live += 1;
                 }
                 None => break,
@@ -767,7 +1135,7 @@ impl Supervisor {
                 )
             });
             for e in live.into_iter().take(excess) {
-                e.exit_requested = true;
+                e.request_exit(ExitReason::OverCapacity);
                 if e.current_run.is_some() {
                     e.drained_at = Some(Instant::now());
                 }
@@ -843,7 +1211,7 @@ impl Supervisor {
             .map(|e| e.id.clone())
             .collect();
         for id in gone {
-            inner.engines.remove(&id);
+            let _ = inner.retire(&id);
         }
         drop(inner);
         self.notify.notify_waiters();
@@ -862,12 +1230,10 @@ impl Supervisor {
         if state != "online" {
             slot.commands.retain(|c| c["cmd"] != "spawn");
             let location = Location::Worker(worker_id);
-            inner
-                .engines
-                .retain(|_, e| e.location != location || e.polled || e.current_run.is_some());
+            inner.retire_where(|e| e.location == location && !e.polled && e.current_run.is_none());
             for e in inner.engines.values_mut() {
                 if e.location == location && e.current_run.is_none() {
-                    e.exit_requested = true;
+                    e.request_exit(ExitReason::WorkerOffline);
                 }
             }
         }
@@ -889,7 +1255,7 @@ impl Supervisor {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.workers.remove(&worker_id);
         let location = Location::Worker(worker_id);
-        inner.engines.retain(|_, e| e.location != location);
+        inner.retire_where(|e| e.location == location);
     }
 
     /// A worker's engine could not import `module`: stop sending it that
@@ -947,9 +1313,7 @@ impl Supervisor {
             slot.commands.clear();
         }
         let location = Location::Worker(worker_id);
-        inner
-            .engines
-            .retain(|_, e| e.location != location || e.current_run.is_some());
+        inner.retire_where(|e| e.location == location && e.current_run.is_none());
     }
 
     /// The worker whose engine holds `run_id`, if a worker's does.
@@ -1199,12 +1563,14 @@ impl Supervisor {
 
     pub fn forget_engine(&self, engine_id: &str) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.engines.remove(engine_id);
+        let _ = inner.retire(engine_id);
     }
 
+    /// Forget the engine with `pid`, as after a cancel killed it. Its process
+    /// is retired, so it is still reaped.
     pub fn forget_pid(&self, pid: u32) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.engines.retain(|_, e| e.pid != Some(pid));
+        inner.retire_where(|e| e.pid == Some(pid));
     }
 
     /// Runs queued and waiting for a resource that were not yet marked.
@@ -1300,80 +1666,19 @@ impl Supervisor {
     }
 
     /// Spawn engines so that every queued run has an engine that can take it,
-    /// within `max_engines`. Idle engines of other keys are asked to exit
-    /// when the pool is full.
+    /// within `max_engines`. When the pool is full, the module first in line
+    /// that cannot get a processor may have one idle engine of another module
+    /// asked to exit.
     pub fn ensure_capacity(&self, _state: &AppState) {
-        // Lock ordering invariant: `inner` before `resources` when both are needed.
-        let mut demand: HashMap<EngineKey, (usize, Vec<i64>)> = HashMap::new();
-        let mut preferred: Vec<(EngineKey, i64)> = Vec::new();
-        let horizon = cereyan_core::now_micros() + crate::scheduler::PREWARM_SECS * 1_000_000;
-        {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let resources = self.resources.lock().unwrap_or_else(|e| e.into_inner());
-            for q in inner.queue.values() {
-                if q.not_before.map(|t| t > horizon).unwrap_or(false) {
-                    continue;
-                }
-                if resources.can_acquire(&q.needs).is_some() {
-                    continue;
-                }
-                if let Some(w) = q
-                    .prefer_worker
-                    .filter(|_| q.prefer_until > cereyan_core::now_micros())
-                {
-                    preferred.push((q.key.clone(), w));
-                    continue;
-                }
-                let entry = demand.entry(q.key.clone()).or_default();
-                entry.0 += 1;
-                if q.remote_ok {
-                    entry.1.push(q.flow_id);
-                }
-            }
-        }
+        let (mut demand, preferred) = self.collect_demand();
         // Collect spawn requests under the lock, then spawn outside it.
-        let mut spawn_requests: Vec<(String, EngineKey)> = Vec::new();
         // Engines queued by the post-spawn re-check, and the handles they
         // produce. Both are filled and drained with `inner` released.
         let mut respawn_requests: Vec<(String, EngineKey)> = Vec::new();
-        let mut spill_requests: Vec<(EngineKey, usize, Vec<i64>)> = Vec::new();
-        let mut evictions: Vec<String> = Vec::new();
-        {
+        let (spawn_requests, spill_requests) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            for j in &inner.jobs {
-                demand.entry(j.key.clone()).or_default().0 += 1;
-            }
-            for (key, (pending, remote_flows)) in &demand {
-                let key = key.clone();
-                let pending = *pending;
-                let remote_flows = remote_flows.clone();
-                let usable = inner.usable_local(&key);
-                let mut to_spawn = pending.saturating_sub(usable);
-                // The server's own processors first: they are warm and nearest.
-                while to_spawn > 0 {
-                    if inner.occupying() >= self.max_engines() {
-                        // Evict one idle local engine of another key.
-                        let victim = inner.engines.values_mut().find(|e| {
-                            e.location == Location::Local
-                                && e.key != key
-                                && e.current_run.is_none()
-                                && !e.exit_requested
-                        });
-                        if let Some(v) = victim {
-                            v.exit_requested = true;
-                            evictions.push(v.id.clone());
-                        }
-                        break;
-                    }
-                    inner.request_spawn(&key, &mut spawn_requests);
-                    to_spawn -= 1;
-                }
-                // What the server cannot take now spills over to workers.
-                if to_spawn > 0 && !remote_flows.is_empty() {
-                    spill_requests.push((key, to_spawn, remote_flows));
-                }
-            }
-        }
+            self.plan_capacity(&mut inner, &mut demand)
+        };
         // Spawn processes outside the lock so other threads can enqueue/dequeue.
         let spawn_keys: Vec<EngineKey> = spawn_requests.iter().map(|(_, k)| k.clone()).collect();
         let spawned = self.spawn_all(spawn_requests);
@@ -1392,9 +1697,13 @@ impl Supervisor {
             // Re-check demand after spawning: other threads may have enqueued
             // more runs while we were spawning. Only spawn more if there is
             // still unmet demand and we haven't hit the engine cap.
-            for (key, (pending, _)) in demand.iter() {
+            for d in demand.iter() {
+                let (key, pending) = (&d.key, d.pending);
                 let still_needed = pending.saturating_sub(inner.usable_local(key));
-                if still_needed > 0 && inner.occupying() < self.max_engines() {
+                if still_needed > 0
+                    && inner.occupying() < self.max_engines()
+                    && !self.spawn_backoff.blocked()
+                {
                     // Queue one more engine for this key; it is created after
                     // the lock is released, like the first round.
                     inner.request_spawn(key, &mut respawn_requests);
@@ -1416,6 +1725,105 @@ impl Supervisor {
         self.notify.notify_waiters();
     }
 
+    /// Queued runs that could start now or soon, per module, in line order:
+    /// a module comes where its earliest such run stands. The same order
+    /// `take_work` uses when an engine decides whether to give up its slot.
+    /// Also returns replays reserved for a worker.
+    fn collect_demand(&self) -> (Vec<Demand>, Vec<(EngineKey, i64)>) {
+        // Lock ordering invariant: `inner` before `resources` when both are needed.
+        let mut demand: Vec<Demand> = Vec::new();
+        let mut index: HashMap<EngineKey, usize> = HashMap::new();
+        let mut preferred: Vec<(EngineKey, i64)> = Vec::new();
+        let now = cereyan_core::now_micros();
+        let horizon = now + crate::scheduler::PREWARM_SECS * 1_000_000;
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let resources = self.resources.lock().unwrap_or_else(|e| e.into_inner());
+        for q in inner.queue.values() {
+            if q.not_before.map(|t| t > horizon).unwrap_or(false) {
+                continue;
+            }
+            if resources.can_acquire(&q.needs).is_some() {
+                continue;
+            }
+            if let Some(w) = q.prefer_worker.filter(|_| q.prefer_until > now) {
+                preferred.push((q.key.clone(), w));
+                continue;
+            }
+            // Look up before inserting: the common case is a key already seen,
+            // and that must not clone it.
+            let i = match index.get(&q.key) {
+                Some(i) => *i,
+                None => {
+                    index.insert(q.key.clone(), demand.len());
+                    demand.push(Demand::new(q.key.clone()));
+                    demand.len() - 1
+                }
+            };
+            demand[i].pending += 1;
+            if q.remote_ok {
+                demand[i].remote_flows.push(q.flow_id);
+            }
+        }
+        (demand, preferred)
+    }
+
+    /// Decide, under `inner`, which engines to start and what spills over to
+    /// workers. Jobs are added to `demand` after the queued runs. At most one
+    /// engine is asked to exit per pass, for the first module in line that
+    /// finds the pool full, and the processor it frees goes to that module.
+    fn plan_capacity(
+        &self,
+        inner: &mut Inner,
+        demand: &mut Vec<Demand>,
+    ) -> (Vec<SpawnRequest>, Vec<SpillRequest>) {
+        for j in &inner.jobs {
+            match demand.iter_mut().find(|d| d.key == j.key) {
+                Some(d) => d.pending += 1,
+                None => {
+                    let mut d = Demand::new(j.key.clone());
+                    d.pending = 1;
+                    demand.push(d);
+                }
+            }
+        }
+        let mut spawn_requests: Vec<SpawnRequest> = Vec::new();
+        let mut spill_requests: Vec<SpillRequest> = Vec::new();
+        // While starting engines keeps failing, start none and evict none: an
+        // eviction would free a processor nothing can fill.
+        let backed_off = self.spawn_backoff.blocked();
+        let mut evicted = false;
+        for d in demand.iter() {
+            let key = &d.key;
+            let usable = inner.usable_local(key);
+            let mut to_spawn = d.pending.saturating_sub(usable);
+            // The server's own processors first: they are warm and nearest.
+            while to_spawn > 0 && !backed_off {
+                if inner.occupying() >= self.max_engines() {
+                    if evicted {
+                        break;
+                    }
+                    evicted = true;
+                    let Some(victim) = inner.eviction_victim(key) else {
+                        break;
+                    };
+                    if let Some(v) = inner.engines.get_mut(&victim) {
+                        v.request_exit(ExitReason::Evicted);
+                    }
+                    // The victim no longer occupies a processor: start this
+                    // module's engine in its place.
+                    continue;
+                }
+                inner.request_spawn(key, &mut spawn_requests);
+                to_spawn -= 1;
+            }
+            // What the server cannot take now spills over to workers.
+            if to_spawn > 0 && !d.remote_flows.is_empty() {
+                spill_requests.push((key.clone(), to_spawn, d.remote_flows.clone()));
+            }
+        }
+        (spawn_requests, spill_requests)
+    }
+
     /// Create every requested engine with `inner` released, returning the
     /// handles for registration. Forking a Python interpreter takes
     /// milliseconds; doing it under the lock would stall every other
@@ -1428,8 +1836,24 @@ impl Supervisor {
         let mut spawned = Vec::with_capacity(requests.len());
         for (id, key) in requests {
             match self.spawn(&id, &key) {
-                Ok(child) => spawned.push((id, key, child)),
-                Err(e) => eprintln!("cereyan: failed to start engine: {e}"),
+                Ok(child) => {
+                    self.counters.spawned.fetch_add(1, Ordering::Relaxed);
+                    self.spawn_backoff.succeeded();
+                    spawned.push((id, key, child));
+                }
+                Err(e) => {
+                    // The next start in this batch would fail the same way
+                    // (typically EAGAIN at the process limit): stop, and wait
+                    // longer after each consecutive failure.
+                    self.counters.spawn_failed.fetch_add(1, Ordering::Relaxed);
+                    let wait = self.spawn_backoff.failed();
+                    eprintln!(
+                        "cereyan: failed to start engine: {e}; retrying in {}s ({} consecutive failures)",
+                        wait.as_secs(),
+                        self.spawn_backoff.consecutive_failures()
+                    );
+                    break;
+                }
             }
         }
         spawned
@@ -1628,16 +2052,24 @@ impl Supervisor {
         engine.last_seen = Instant::now();
         engine.pid = Some(pid);
         engine.polled = true;
-        engine.current_run = None;
+        if engine.current_run.take().is_some() {
+            engine.idle_since = Instant::now();
+        }
         engine.run_since = None;
         engine.drained_at = None;
-        if engine.exit_requested
-            || engine.runs_done >= max_runs
-            || state != "online"
-            || (occupying > processors && engine.adopted)
-        {
-            inner.engines.remove(engine_id);
-            return WorkDecision::Exit;
+        let reason = if engine.exit_requested {
+            Some(engine.exit_reason.unwrap_or(ExitReason::Evicted))
+        } else if engine.runs_done >= max_runs {
+            Some(ExitReason::MaxRuns)
+        } else if state != "online" {
+            Some(ExitReason::WorkerOffline)
+        } else if occupying > processors && engine.adopted {
+            Some(ExitReason::OverCapacity)
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            return self.exit_engine(inner, engine_id, reason);
         }
         let eligible = &inner.workers[&worker_id].eligible;
         let broken = &inner.workers[&worker_id].broken;
@@ -1702,6 +2134,26 @@ impl Supervisor {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let inner = &mut *guard;
         let known = inner.engines.contains_key(engine_id);
+        if !known && location == Location::Local {
+            // One of ours that was told to exit and asked again: the exit never
+            // reached it (a dropped response), so it is still running. Take its
+            // process back from `retiring`, or the grace period would kill it
+            // in the middle of whatever it takes next.
+            if let Some(i) = inner.retiring.iter().position(|r| r.id == engine_id) {
+                let r = inner.retiring.swap_remove(i);
+                let mut engine = Engine::new(
+                    engine_id.to_string(),
+                    key.clone(),
+                    Some(pid),
+                    Some(r.child),
+                    false,
+                );
+                engine.polled = true;
+                engine.slot = inner.free_slot(location);
+                inner.engines.insert(engine_id.to_string(), engine);
+            }
+        }
+        let known = inner.engines.contains_key(engine_id);
         if !known {
             // An engine we did not spawn (previous server) or one that
             // reconnected after a restart: track it.
@@ -1720,20 +2172,32 @@ impl Supervisor {
         engine.last_seen = Instant::now();
         engine.pid = Some(pid);
         engine.polled = true;
-        engine.current_run = None;
+        if engine.current_run.take().is_some() {
+            engine.idle_since = Instant::now();
+        }
         engine.run_since = None;
         engine.drained_at = None;
         let stale = match (engine.module_mtime, mtime) {
             (Some(a), Some(b)) => a != b,
             _ => false,
         };
-        if engine.exit_requested
-            || engine.runs_done >= max_runs
-            || stale
-            || (over_capacity && engine.adopted)
-        {
-            inner.engines.remove(engine_id);
-            return WorkDecision::Exit;
+        // Checked in this order, so each exit has exactly one reason.
+        let reason = if engine.exit_requested {
+            Some(engine.exit_reason.unwrap_or(ExitReason::Evicted))
+        } else if engine.runs_done >= max_runs {
+            Some(ExitReason::MaxRuns)
+        } else if stale {
+            Some(ExitReason::StaleModule)
+        } else if over_capacity && engine.adopted {
+            Some(ExitReason::OverCapacity)
+        } else {
+            None
+        };
+        // An engine that has not completed a run yet paid for its start and
+        // import; it serves a run of its own before it gives up its processor.
+        let fresh = engine.runs_done == 0;
+        if let Some(reason) = reason {
+            return self.exit_engine(inner, engine_id, reason);
         }
         let _ = server_url;
         if let Some(pos) = inner.jobs.iter().position(|j| &j.key == key) {
@@ -1743,7 +2207,9 @@ impl Supervisor {
         // The first run in line that can start goes to a free engine, whatever
         // its module. When it is another module's and nothing can serve it (no
         // idle engine of that module, no room to start one), this engine
-        // exits to make that room rather than take a later run of its own.
+        // exits to make that room rather than take a later run of its own,
+        // unless it is fresh: then it takes the first run of its own module
+        // and yields only when it has none.
         let now = cereyan_core::now_micros();
         let mut resources = self.resources.lock().unwrap_or_else(|e| e.into_inner());
         let mut blocked_ahead: Vec<i64> = Vec::new();
@@ -1752,6 +2218,9 @@ impl Supervisor {
         let mut served_keys: std::collections::HashSet<&EngineKey> =
             std::collections::HashSet::new();
         let idle_keys = inner.idle_engine_keys();
+        // Set when a run ahead needs this processor: the engine yields unless
+        // it is fresh and finds a run of its own further down the line.
+        let mut must_yield = false;
         for (k, q) in inner.queue.iter() {
             if q.not_before.map(|t| t > now).unwrap_or(false)
                 || q.reserved_elsewhere(Location::Local, now)
@@ -1766,7 +2235,7 @@ impl Supervisor {
                 take = Some(*k);
                 break;
             }
-            if served_keys.contains(&q.key) {
+            if must_yield || served_keys.contains(&q.key) {
                 continue;
             }
             let idle_other = inner.has_idle_other(&idle_keys, &q.key, engine_id);
@@ -1781,9 +2250,14 @@ impl Supervisor {
                 continue;
             }
             // Pool full and nothing can take that run: give up this slot.
+            must_yield = true;
+            if !fresh {
+                break;
+            }
+        }
+        if must_yield && take.is_none() {
             drop(resources);
-            inner.engines.remove(engine_id);
-            return WorkDecision::Exit;
+            return self.exit_engine(inner, engine_id, ExitReason::Yielded);
         }
         let Some(k) = take else {
             return WorkDecision::Wait;
@@ -1823,6 +2297,7 @@ impl Supervisor {
             if e.current_run == Some(run_id) {
                 e.current_run = None;
                 e.run_since = None;
+                e.idle_since = Instant::now();
             }
         }
         inner.push(item);
@@ -1842,8 +2317,9 @@ impl Supervisor {
             if e.current_run == Some(run_id) {
                 e.current_run = None;
                 e.runs_done += 1;
+                e.idle_since = Instant::now();
                 if e.key.isolated {
-                    e.exit_requested = true;
+                    e.request_exit(ExitReason::MaxRuns);
                 }
             }
         }
@@ -1879,7 +2355,7 @@ impl Supervisor {
         for id in &out {
             inner.remove(*id);
         }
-        inner.engines.remove(engine_id);
+        let _ = inner.retire(engine_id);
         out
     }
 
@@ -2039,6 +2515,8 @@ impl Supervisor {
     /// the runs that need a terminal state: (run_id, was_cancelling).
     fn sweep(&self) -> Vec<(i64, bool, String)> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // Retired processes are waited on with the lock released.
+        let retiring = std::mem::take(&mut inner.retiring);
         let mut dead: Vec<String> = Vec::new();
         for e in inner.engines.values_mut() {
             // A worker's engine has no process here to check. One that never
@@ -2065,20 +2543,96 @@ impl Supervisor {
         }
         let mut out = Vec::new();
         for id in dead {
+            // An owned child here already answered `try_wait`, so it is reaped;
+            // the rest have no process of ours.
             if let Some(e) = inner.engines.remove(&id) {
                 if let Some(run_id) = e.current_run {
                     out.push((run_id, false, id));
                 }
             }
         }
+        drop(inner);
+        self.reap(retiring);
         out
+    }
+
+    /// Collect the exit status of retired engine processes, killing any still
+    /// alive after `retire_grace`. Runs without `inner`; the ones not done yet
+    /// go back for the next tick.
+    fn reap(&self, mut retiring: Vec<Retiring>) {
+        if retiring.is_empty() {
+            return;
+        }
+        // Past their grace: candidates to kill. One that polled again while
+        // this list was outside the lock was adopted without its process;
+        // give the process back to its engine instead of killing it.
+        if retiring
+            .iter()
+            .any(|r| r.since.elapsed() >= self.retire_grace)
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut kept = Vec::with_capacity(retiring.len());
+            for r in retiring.drain(..) {
+                match inner.engines.get_mut(&r.id) {
+                    Some(e) if e.child.is_none() && e.location == Location::Local => {
+                        e.child = Some(r.child);
+                        e.adopted = false;
+                    }
+                    _ => kept.push(r),
+                }
+            }
+            retiring = kept;
+        }
+        retiring.retain_mut(|r| match r.child.try_wait() {
+            Ok(Some(_)) => {
+                self.counters.reaped.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+            Ok(None) if r.since.elapsed() < self.retire_grace => true,
+            Ok(None) => {
+                eprintln!(
+                    "cereyan: engine {} did not exit within {}s of leaving the pool; killing it",
+                    r.id,
+                    self.retire_grace.as_secs()
+                );
+                let _ = r.child.kill();
+                let _ = r.child.wait();
+                self.counters.killed.fetch_add(1, Ordering::Relaxed);
+                self.counters.reaped.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+            // Not waitable any more (already reaped elsewhere): nothing to hold.
+            Err(_) => false,
+        });
+        if !retiring.is_empty() {
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retiring
+                .extend(retiring);
+        }
+    }
+
+    /// Hold the supervisor lock, for tests that check something does not need it.
+    #[cfg(test)]
+    pub(crate) fn hold_lock_for_test(&self) -> impl Drop + '_ {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Retired engine processes not reaped yet.
+    pub fn retiring_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retiring
+            .len()
     }
 }
 
 pub enum WorkDecision {
     Run(i64),
     Job(serde_json::Value),
-    Exit,
+    Exit(ExitReason),
     Wait,
 }
 
@@ -2276,7 +2830,7 @@ mod tests {
     fn take(s: &Supervisor, engine: &str, module: &str) -> Option<i64> {
         match s.take_work(engine, 1, &key(module), "") {
             WorkDecision::Run(id) => Some(id),
-            WorkDecision::Exit => Some(-1),
+            WorkDecision::Exit(_) => Some(-1),
             _ => None,
         }
     }
@@ -3492,5 +4046,611 @@ mod resource_row_tests {
         let obj = s.resources_snapshot();
         assert_eq!(obj["brand-new"]["total"], serde_json::json!(12.0));
         assert_eq!(obj["brand-new"]["used"], serde_json::json!(3.0));
+    }
+}
+
+/// Engine lifecycle and pool order: reaping retired engines, exit reasons,
+/// churn accounting, spawn order and eviction, and spawn backoff.
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    fn sup_with(max: usize, extra: serde_json::Value) -> Supervisor {
+        let mut config = json!({"home": std::env::temp_dir(), "max_engines": max});
+        if let (Some(c), Some(e)) = (config.as_object_mut(), extra.as_object()) {
+            c.extend(e.clone());
+        }
+        let config: ServeConfig = serde_json::from_value(config).unwrap();
+        Supervisor::new(&config)
+    }
+
+    fn sup(max: usize) -> Supervisor {
+        sup_with(max, json!({}))
+    }
+
+    fn key(module: &str) -> EngineKey {
+        EngineKey {
+            source_dir: "/nonexistent".into(),
+            module: module.into(),
+            isolated: false,
+            nice: 0,
+        }
+    }
+
+    fn queued(run_id: i64, module: &str, order: i64) -> QueuedRun {
+        QueuedRun {
+            run_id,
+            key: key(module),
+            priority: 0,
+            order,
+            needs: Vec::new(),
+            not_before: None,
+            flow_id: 1,
+            remote_ok: false,
+            prefer_worker: None,
+            prefer_until: 0,
+        }
+    }
+
+    /// A local engine this server "spawned", optionally owning `child`.
+    fn engine(id: &str, module: &str, child: Option<Child>) -> Engine {
+        let pid = child.as_ref().map(|c| c.id());
+        let mut e = Engine::new(id.into(), key(module), pid, child, false);
+        e.polled = true;
+        e
+    }
+
+    fn insert(s: &Supervisor, e: Engine) {
+        s.inner.lock().unwrap().engines.insert(e.id.clone(), e);
+    }
+
+    #[cfg(unix)]
+    fn sleeper(secs: &str) -> Child {
+        Command::new("sleep")
+            .arg(secs)
+            .spawn()
+            .expect("sleep starts")
+    }
+
+    /// Sweep until nothing is retiring, or give up after `limit`.
+    fn sweep_until_reaped(s: &Supervisor, limit: Duration) {
+        let end = Instant::now() + limit;
+        while s.retiring_count() > 0 && Instant::now() < end {
+            s.sweep();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn decide(s: &Supervisor, engine_id: &str, module: &str) -> WorkDecision {
+        s.take_work(engine_id, 1, &key(module), "")
+    }
+
+    fn exit_reason(d: WorkDecision) -> Option<ExitReason> {
+        match d {
+            WorkDecision::Exit(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    // -- 1. reaping ----------------------------------------------------------
+
+    #[cfg(unix)]
+    #[test]
+    fn retiring_an_engine_keeps_its_process_for_reaping() {
+        let s = sup(2);
+        insert(&s, engine("a", "etl", Some(sleeper("0"))));
+        let mut inner = s.inner.lock().unwrap();
+        assert!(inner.retire("a").is_some());
+        assert!(!inner.engines.contains_key("a"));
+        assert_eq!(inner.retiring.len(), 1, "its child waits to be reaped");
+    }
+
+    #[test]
+    fn retiring_an_adopted_engine_holds_no_process() {
+        let s = sup(2);
+        let mut e = Engine::new("adopted-1".into(), key("etl"), Some(999_999), None, true);
+        e.polled = true;
+        insert(&s, e);
+        s.forget_pid(999_999);
+        let inner = s.inner.lock().unwrap();
+        assert!(inner.engines.is_empty());
+        assert!(inner.retiring.is_empty(), "not ours to wait on or kill");
+    }
+
+    /// Every removal of an engine goes through `retire`, so no future path can
+    /// drop an owned `Child` unreaped. `sweep` is the one exception: it removes
+    /// engines whose process already answered `try_wait`.
+    #[test]
+    fn no_engine_is_removed_without_retire() {
+        let src = include_str!("supervisor.rs");
+        let body = &src[..src.find("#[cfg(test)]\nmod tests {").expect("test module")];
+        let mut current_fn = "";
+        let mut offenders = Vec::new();
+        for (n, line) in body.lines().enumerate() {
+            let t = line.trim_start();
+            if let Some(rest) = t
+                .strip_prefix("fn ")
+                .or_else(|| t.strip_prefix("pub fn "))
+                .or_else(|| t.strip_prefix("pub(crate) fn "))
+            {
+                current_fn = rest.split(['(', '<']).next().unwrap_or("");
+            }
+            if t.starts_with("//") {
+                continue;
+            }
+            if (t.contains("engines.remove(") || t.contains("engines.retain("))
+                && !matches!(current_fn, "retire" | "sweep")
+            {
+                offenders.push(format!("line {}: {} (in fn {current_fn})", n + 1, t));
+            }
+        }
+        assert!(offenders.is_empty(), "use Inner::retire: {offenders:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sweep_reaps_every_retired_engine() {
+        let s = sup(4);
+        // The retirement paths that take an engine out of the pool.
+        let mut pids = Vec::new();
+        for (id, module) in [
+            ("a", "max"),
+            ("b", "evicted"),
+            ("c", "forget"),
+            ("d", "pid"),
+        ] {
+            let e = engine(id, module, Some(sleeper("0")));
+            pids.push(e.pid.unwrap());
+            insert(&s, e);
+        }
+        s.inner
+            .lock()
+            .unwrap()
+            .engines
+            .get_mut("a")
+            .unwrap()
+            .runs_done = u32::MAX;
+        assert_eq!(
+            exit_reason(decide(&s, "a", "max")),
+            Some(ExitReason::MaxRuns)
+        );
+        s.inner
+            .lock()
+            .unwrap()
+            .engines
+            .get_mut("b")
+            .unwrap()
+            .request_exit(ExitReason::Evicted);
+        assert_eq!(
+            exit_reason(decide(&s, "b", "evicted")),
+            Some(ExitReason::Evicted)
+        );
+        s.forget_engine("c");
+        s.forget_pid(pids[3]);
+        assert_eq!(s.retiring_count(), 4);
+        sweep_until_reaped(&s, Duration::from_secs(5));
+        assert_eq!(s.retiring_count(), 0);
+        assert_eq!(s.counters.reaped.load(Ordering::Relaxed), 4);
+        for pid in pids {
+            // A zombie still answers signal 0; a reaped process does not.
+            assert!(!process::is_alive(pid), "pid {pid} was left a zombie");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_retired_engine_that_does_not_exit_is_killed_and_reaped() {
+        let mut s = sup(2);
+        s.retire_grace = Duration::from_millis(100);
+        let e = engine("a", "etl", Some(sleeper("60")));
+        let pid = e.pid.unwrap();
+        insert(&s, e);
+        s.forget_engine("a");
+        s.sweep();
+        assert_eq!(s.retiring_count(), 1, "still within its grace");
+        std::thread::sleep(Duration::from_millis(150));
+        s.sweep();
+        assert_eq!(s.retiring_count(), 0);
+        assert_eq!(s.counters.killed.load(Ordering::Relaxed), 1);
+        assert!(!process::is_alive(pid));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_busy_draining_engine_is_never_retired() {
+        let mut s = sup(2);
+        s.retire_grace = Duration::ZERO;
+        let mut e = engine("a", "etl", Some(sleeper("60")));
+        let pid = e.pid.unwrap();
+        e.current_run = Some(7);
+        e.drained_at = Some(Instant::now());
+        e.request_exit(ExitReason::OverCapacity);
+        insert(&s, e);
+        s.sweep();
+        s.sweep();
+        assert!(s.inner.lock().unwrap().engines.contains_key("a"));
+        assert_eq!(s.retiring_count(), 0);
+        assert!(process::is_alive(pid), "its run is not interrupted");
+        // Clean up the sleeper.
+        let mut inner = s.inner.lock().unwrap();
+        let mut child = inner.engines.get_mut("a").unwrap().child.take().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// Take the sleeper back out of the pool and end it.
+    #[cfg(unix)]
+    fn end_child(s: &Supervisor, id: &str) {
+        let child = s
+            .inner
+            .lock()
+            .unwrap()
+            .engines
+            .get_mut(id)
+            .and_then(|e| e.child.take());
+        if let Some(mut c) = child {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
+    /// An exit the engine never received: it asks again and gets its own
+    /// process back, so the grace period cannot kill it mid-run.
+    #[cfg(unix)]
+    #[test]
+    fn an_engine_that_missed_its_exit_keeps_its_process() {
+        let mut s = sup(2);
+        s.retire_grace = Duration::ZERO;
+        let mut e = engine("a", "etl", Some(sleeper("60")));
+        let pid = e.pid.unwrap();
+        e.request_exit(ExitReason::Evicted);
+        insert(&s, e);
+        assert_eq!(
+            exit_reason(decide(&s, "a", "etl")),
+            Some(ExitReason::Evicted)
+        );
+        assert_eq!(s.retiring_count(), 1);
+        // The response was lost; the engine polls again.
+        assert!(matches!(decide(&s, "a", "etl"), WorkDecision::Wait));
+        assert_eq!(s.retiring_count(), 0, "its process came back");
+        {
+            let inner = s.inner.lock().unwrap();
+            let e = &inner.engines["a"];
+            assert!(e.child.is_some() && !e.adopted);
+        }
+        s.sweep();
+        assert!(process::is_alive(pid), "not killed after the grace period");
+        end_child(&s, "a");
+    }
+
+    /// The same, when the engine polls while `sweep` has the retiring list
+    /// outside the lock: the kill step gives the process back instead.
+    #[cfg(unix)]
+    #[test]
+    fn an_engine_that_polls_during_a_sweep_is_not_killed() {
+        let mut s = sup(2);
+        s.retire_grace = Duration::ZERO;
+        let mut e = engine("a", "etl", Some(sleeper("60")));
+        let pid = e.pid.unwrap();
+        e.request_exit(ExitReason::Evicted);
+        insert(&s, e);
+        let _ = decide(&s, "a", "etl");
+        let taken = std::mem::take(&mut s.inner.lock().unwrap().retiring);
+        // Polls now: not found in `retiring`, so adopted without a process.
+        assert!(matches!(decide(&s, "a", "etl"), WorkDecision::Wait));
+        s.reap(taken);
+        assert_eq!(s.counters.killed.load(Ordering::Relaxed), 0);
+        assert!(process::is_alive(pid));
+        {
+            let inner = s.inner.lock().unwrap();
+            assert!(
+                inner.engines["a"].child.is_some(),
+                "the process went back to its engine"
+            );
+            assert!(inner.retiring.is_empty());
+        }
+        end_child(&s, "a");
+    }
+
+    // -- 2. exit reasons -----------------------------------------------------
+
+    #[test]
+    fn exit_reasons_follow_the_check_order() {
+        let s = sup(4);
+        // Asked to exit and over its run limit: the request wins.
+        let mut e = engine("a", "etl", None);
+        e.runs_done = u32::MAX;
+        e.request_exit(ExitReason::OverCapacity);
+        insert(&s, e);
+        assert_eq!(
+            exit_reason(decide(&s, "a", "etl")),
+            Some(ExitReason::OverCapacity)
+        );
+        // An eviction mark with no recorded reason reads as evicted.
+        let mut e = engine("b", "etl", None);
+        e.exit_requested = true;
+        insert(&s, e);
+        assert_eq!(
+            exit_reason(decide(&s, "b", "etl")),
+            Some(ExitReason::Evicted)
+        );
+        // Run limit.
+        let mut e = engine("c", "etl", None);
+        e.runs_done = u32::MAX;
+        insert(&s, e);
+        assert_eq!(
+            exit_reason(decide(&s, "c", "etl")),
+            Some(ExitReason::MaxRuns)
+        );
+        assert_eq!(s.counters.exited(ExitReason::MaxRuns), 1);
+        assert_eq!(s.counters.exited(ExitReason::Evicted), 1);
+    }
+
+    #[test]
+    fn an_engine_whose_module_changed_exits_as_stale() {
+        let dir = std::env::temp_dir().join(format!("cereyan-stale-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mod_stale.py");
+        std::fs::write(&path, "x = 1\n").unwrap();
+        let k = EngineKey {
+            source_dir: dir.display().to_string(),
+            module: "mod_stale".into(),
+            isolated: false,
+            nice: 0,
+        };
+        let s = sup(2);
+        let mut e = Engine::new("a".into(), k.clone(), None, None, false);
+        e.polled = true;
+        insert(&s, e);
+        let later = SystemTime::now() + Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        s.mtimes.lock().unwrap().clear();
+        let d = s.take_work("a", 1, &k, "");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(exit_reason(d), Some(ExitReason::StaleModule));
+    }
+
+    #[test]
+    fn shrinking_the_pool_tells_engines_they_are_over_capacity() {
+        if cpu_count() < 2 {
+            return;
+        }
+        let s = sup(2);
+        insert(&s, engine("a", "etl", None));
+        insert(&s, engine("b", "etl", None));
+        s.set_max_engines(1);
+        let reasons: Vec<_> = ["a", "b"]
+            .iter()
+            .filter_map(|id| exit_reason(decide(&s, id, "etl")))
+            .collect();
+        assert_eq!(reasons, vec![ExitReason::OverCapacity]);
+    }
+
+    #[test]
+    fn a_worker_engine_exits_when_its_worker_goes_offline() {
+        let s = sup(2);
+        {
+            let mut inner = s.inner.lock().unwrap();
+            inner.workers.insert(
+                3,
+                WorkerSlot {
+                    name: "w3".into(),
+                    processors: 2,
+                    state: "draining".into(),
+                    eligible: Default::default(),
+                    last_seen: Instant::now(),
+                    commands: Vec::new(),
+                    broken: Default::default(),
+                    next_engine: 0,
+                },
+            );
+        }
+        assert_eq!(
+            exit_reason(decide(&s, "w3-1", "etl")),
+            Some(ExitReason::WorkerOffline)
+        );
+    }
+
+    #[test]
+    fn exit_reasons_serialise_in_snake_case() {
+        for r in ExitReason::ALL {
+            assert_eq!(serde_json::to_value(r).unwrap(), json!(r.as_str()));
+        }
+    }
+
+    #[test]
+    fn churn_is_reported_once_per_module_per_minute() {
+        let s = sup(2);
+        let mut inner = s.inner.lock().unwrap();
+        let lines: Vec<u32> = (0..40)
+            .filter_map(|_| inner.note_churn("flows.options"))
+            .collect();
+        assert_eq!(
+            lines,
+            vec![CHURN_LOG_THRESHOLD + 1],
+            "one line, when it crosses"
+        );
+        assert_eq!(inner.note_churn("flows.pnl"), None, "counted per module");
+        // A new minute starts a new window.
+        inner.churn.get_mut("flows.options").unwrap().window_start -= CHURN_WINDOW;
+        let again: Vec<u32> = (0..40)
+            .filter_map(|_| inner.note_churn("flows.options"))
+            .collect();
+        assert_eq!(again.len(), 1);
+        assert!(
+            !ExitReason::MaxRuns.is_churn(),
+            "normal retirement is not churn"
+        );
+        let line = churn_line("flows.options", 40, 4, 9);
+        for part in [
+            "flows.options",
+            "40 times",
+            "max_engines=4",
+            "modules with queued runs=9",
+        ] {
+            assert!(line.contains(part), "{line}");
+        }
+    }
+
+    // -- 3. pool order and eviction -----------------------------------------
+
+    /// An idle engine of `module` that has served a run, idle for `idle_secs`.
+    fn served(id: &str, module: &str, idle_secs: u64) -> Engine {
+        let mut e = engine(id, module, None);
+        e.runs_done = 1;
+        e.idle_since = Instant::now() - Duration::from_secs(idle_secs);
+        e
+    }
+
+    fn plan(s: &Supervisor) -> Vec<String> {
+        let (mut demand, _) = s.collect_demand();
+        let mut inner = s.inner.lock().unwrap();
+        let (spawns, _) = s.plan_capacity(&mut inner, &mut demand);
+        let keys: Vec<EngineKey> = spawns.iter().map(|(_, k)| k.clone()).collect();
+        inner.finish_starting(&keys);
+        keys.into_iter().map(|k| k.module).collect()
+    }
+
+    fn evicted(s: &Supervisor) -> Vec<String> {
+        let inner = s.inner.lock().unwrap();
+        let mut v: Vec<String> = inner
+            .engines
+            .values()
+            .filter(|e| e.exit_reason == Some(ExitReason::Evicted))
+            .map(|e| e.id.clone())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn demand_is_in_line_order() {
+        let s = sup(8);
+        for (i, m) in ["c", "a", "b", "a", "c"].iter().enumerate() {
+            s.enqueue(queued(i as i64 + 1, m, i as i64));
+        }
+        let (demand, _) = s.collect_demand();
+        let order: Vec<(&str, usize)> = demand
+            .iter()
+            .map(|d| (d.key.module.as_str(), d.pending))
+            .collect();
+        assert_eq!(order, vec![("c", 2), ("a", 2), ("b", 1)]);
+    }
+
+    #[test]
+    fn a_full_pool_frees_its_slot_for_the_module_heading_the_line() {
+        if cpu_count() < 2 {
+            return;
+        }
+        let s = sup(2);
+        insert(&s, served("b", "b", 50));
+        insert(&s, served("c", "c", 2));
+        s.enqueue(queued(1, "a", 1));
+        s.enqueue(queued(2, "d", 2));
+        assert_eq!(plan(&s), vec!["a"], "the head of the line, and only it");
+        assert_eq!(evicted(&s), vec!["b"], "the engine idle longest");
+    }
+
+    #[test]
+    fn engines_that_have_not_served_a_run_are_not_evicted() {
+        if cpu_count() < 2 {
+            return;
+        }
+        let s = sup(2);
+        insert(&s, engine("b", "b", None));
+        let mut busy = served("c", "c", 99);
+        busy.current_run = Some(42);
+        insert(&s, busy);
+        s.enqueue(queued(1, "a", 1));
+        assert!(plan(&s).is_empty(), "nothing to evict: the run waits");
+        assert!(evicted(&s).is_empty());
+    }
+
+    #[test]
+    fn a_fresh_engine_takes_its_own_run_before_yielding() {
+        let s = sup(1);
+        insert(&s, engine("b", "b", None));
+        s.enqueue(queued(1, "a", 1));
+        s.enqueue(queued(2, "b", 2));
+        assert!(matches!(decide(&s, "b", "b"), WorkDecision::Run(2)));
+    }
+
+    #[test]
+    fn an_engine_that_has_served_yields_to_the_head_of_the_line() {
+        let s = sup(1);
+        insert(&s, served("b", "b", 1));
+        s.enqueue(queued(1, "a", 1));
+        s.enqueue(queued(2, "b", 2));
+        assert_eq!(exit_reason(decide(&s, "b", "b")), Some(ExitReason::Yielded));
+        assert_eq!(s.counters.exited(ExitReason::Yielded), 1);
+    }
+
+    #[test]
+    fn a_fresh_engine_with_nothing_of_its_own_yields() {
+        let s = sup(1);
+        insert(&s, engine("b", "b", None));
+        s.enqueue(queued(1, "a", 1));
+        assert_eq!(exit_reason(decide(&s, "b", "b")), Some(ExitReason::Yielded));
+    }
+
+    // -- 4. spawn backoff ---------------------------------------------------
+
+    #[test]
+    fn spawn_backoff_doubles_to_a_minute_and_resets() {
+        let b = SpawnBackoff::default();
+        let waits: Vec<u64> = (0..8).map(|_| b.failed_at(0).as_secs()).collect();
+        assert_eq!(waits, vec![1, 2, 4, 8, 16, 32, 60, 60]);
+        assert!(b.blocked_at(59_999));
+        assert!(!b.blocked_at(60_000));
+        assert_eq!(b.consecutive_failures(), 8);
+        b.succeeded();
+        assert_eq!(b.consecutive_failures(), 0);
+        assert!(!b.blocked_at(0));
+    }
+
+    #[test]
+    fn unhealthy_only_while_failures_are_recent() {
+        let b = SpawnBackoff::default();
+        b.failed_at(0);
+        b.failed_at(1_000);
+        assert!(!b.unhealthy_at(1_000), "two failures are not enough");
+        b.failed_at(3_000);
+        assert!(b.unhealthy_at(3_000));
+        let limit = SPAWN_UNHEALTHY_FOR.as_millis() as u64;
+        assert!(b.unhealthy_at(3_000 + limit - 1));
+        // Nothing left to start, so nothing retried: the failure ages out.
+        assert!(!b.unhealthy_at(3_000 + limit));
+        // A new failure while still trying makes it unhealthy again.
+        b.failed_at(3_000 + limit);
+        assert!(b.unhealthy_at(3_000 + limit));
+    }
+
+    #[test]
+    fn a_failed_spawn_stops_the_batch_and_backs_off() {
+        let s = sup_with(4, json!({"python": "/nonexistent/python"}));
+        let requests: Vec<(String, EngineKey)> =
+            (0..3).map(|i| (format!("e{i}"), key("etl"))).collect();
+        assert!(s.spawn_all(requests).is_empty());
+        assert_eq!(
+            s.counters.spawn_failed.load(Ordering::Relaxed),
+            1,
+            "one try, not three"
+        );
+        assert!(s.spawn_backoff.blocked());
+    }
+
+    #[test]
+    fn nothing_is_started_or_evicted_while_backed_off() {
+        let s = sup(1);
+        insert(&s, served("b", "b", 50));
+        s.enqueue(queued(1, "a", 1));
+        s.spawn_backoff.failed();
+        assert!(plan(&s).is_empty());
+        assert!(evicted(&s).is_empty());
     }
 }

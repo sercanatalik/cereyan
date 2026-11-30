@@ -41,6 +41,11 @@ TARGETS_MS = {
     # Microseconds, not milliseconds: this dict is ceilings for lower-is-better
     # numbers, and already mixes units via the _per_s keys above.
     "task_run_cost_us": 200.0,
+    # A pool with more modules than processors: engines started per completed
+    # run (about 1 when every run needs a fresh engine; the outage this guards
+    # against reached 10) and the wall time for the batch.
+    "churn_spawns_per_run": 1.5,
+    "churn_64_runs_ms": 10_000.0,
 }
 FLOORS = {"task_transitions_per_s": 20_000.0, "log_lines_per_s": 100_000.0}
 
@@ -113,12 +118,12 @@ def seed_runs(home, n):
 
 
 class Server:
-    def __init__(self, home, directory, env=None, port=0, open_browser=False):
+    def __init__(self, home, directory, env=None, port=0, open_browser=False, args=None):
         self.home = home
         full = dict(os.environ, CEREYAN_HOME=home, **(env or {}))
         if not open_browser:
             full["CEREYAN_NO_BROWSER"] = "1"
-        args = [sys.executable, "-m", "cereyan", "serve", directory, "--port", str(port)] + ([] if open_browser else ["--no-open"])
+        args = [sys.executable, "-m", "cereyan", "serve", directory, "--port", str(port)] + ([] if open_browser else ["--no-open"]) + list(args or [])
         self.t0 = time.perf_counter()
         self.proc = subprocess.Popen(args, env=full, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         path = os.path.join(home, "server.json")
@@ -224,6 +229,53 @@ def bench(quick: bool) -> dict:
     return results
 
 
+CHURN_MODULE = '''
+from cereyan import App
+app = App("{project}")
+
+@app.flow
+def {name}(seconds: float = 0.0):
+    import time
+    time.sleep(seconds)
+'''
+
+
+def bench_churn() -> dict:
+    """9 modules on 4 processors, one holding its processor: 64 short runs
+    interleaved across the other 8, as a backlog of minute schedules leaves them."""
+    home = tempfile.mkdtemp(prefix="cereyan-churn-")
+    proj = os.path.join(home, "lane")
+    os.makedirs(proj)
+    names = [f"m{i}" for i in range(9)]
+    for i, name in enumerate(names):
+        with open(os.path.join(proj, f"{name}.py"), "w") as fh:
+            fh.write(CHURN_MODULE.format(project=f"p{i}", name=name))
+    srv = Server(home, proj, args=["--max-engines", "4"])
+    try:
+        url = srv.url
+        flows = {f["name"]: f for f in api(url, "/api/flows")}
+        stream = api(url, f"/api/flows/{flows['m0']['id']}/runs", {"parameters": {"seconds": 600.0}})
+        deadline = time.time() + 60
+        while (state := api(url, f"/api/runs/{stream['id']}")["state"]["type"]) != "Running":
+            if state in ("Completed", "Failed", "Cancelled", "Crashed") or time.time() > deadline:
+                raise RuntimeError(f"churn: the long-running m0 run did not start ({state})")
+            time.sleep(0.05)
+        t0 = time.perf_counter()
+        ids = [
+            api(url, f"/api/flows/{flows[names[1 + i % 8]]['id']}/runs", {"parameters": {}})["id"]
+            for i in range(64)
+        ]
+        runs = [wait_run(url, i) for i in ids]
+        wall_ms = (time.perf_counter() - t0) * 1000
+        assert all(r["state"]["type"] == "Completed" for r in runs), "churn runs did not complete"
+        # Engine ids are engine-<server pid>-<n>; n counts every engine asked for.
+        spawned = 1 + max(int(r["engine_id"].rsplit("-", 1)[1]) for r in runs)
+        api(url, f"/api/runs/{stream['id']}/cancel", {})
+    finally:
+        srv.stop()
+    return {"churn_spawns_per_run": spawned / len(ids), "churn_64_runs_ms": wall_ms}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--update-baseline", action="store_true")
@@ -237,6 +289,7 @@ def main() -> int:
     )
     args = ap.parse_args()
     results = bench(args.quick)
+    results.update(bench_churn())
     baseline = json.load(open(BASELINE)) if os.path.exists(BASELINE) else {}
     if not baseline and not args.update_baseline:
         print(f"no baseline for {PLATFORM} ({BASELINE}); checking targets only", file=sys.stderr)

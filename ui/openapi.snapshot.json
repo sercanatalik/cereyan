@@ -1538,6 +1538,20 @@
         ],
         "type": "object"
       },
+      "ExitReason": {
+        "description": "Why an engine was told to exit. Sent to the engine with `exit` and logged.",
+        "enum": [
+          "evicted",
+          "max_runs",
+          "stale_module",
+          "over_capacity",
+          "yielded",
+          "worker_offline",
+          "shutdown",
+          "resetting"
+        ],
+        "type": "string"
+      },
       "Expectation": {
         "description": "An armed expectation of a proactive rule.",
         "properties": {
@@ -6014,6 +6028,17 @@
           "exit": {
             "type": "boolean"
           },
+          "reason": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ExitReason",
+                "description": "Why the engine is told to exit; present only when `exit` is true."
+              }
+            ]
+          },
           "run": {
             "oneOf": [
               {
@@ -7597,6 +7622,9 @@
         "responses": {
           "200": {
             "description": "Server is up"
+          },
+          "503": {
+            "description": "Server is up but cannot start engines; the body names the reason"
           }
         },
         "tags": []

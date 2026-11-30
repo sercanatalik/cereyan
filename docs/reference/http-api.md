@@ -26,6 +26,7 @@ The MCP endpoint (`POST /mcp`) is not part of the OpenAPI document; see [MCP too
 | Status | Body |
 |---|---|
 | 200 | Server is up |
+| 503 | Server is up but cannot start engines; the body names the reason |
 
 ### `GET /api/server`
 
@@ -1738,6 +1739,12 @@ One engine as the Queue page shows it.
 | `items` | [`Event`](#event)[] | yes |  |
 | `next_cursor` | integer or null (int64) | no |  |
 
+### `ExitReason`
+
+Why an engine was told to exit. Sent to the engine with `exit` and logged.
+
+One of: `evicted`, `max_runs`, `stale_module`, `over_capacity`, `yielded`, `worker_offline`, `shutdown`, `resetting`.
+
 ### `Expectation`
 
 An armed expectation of a proactive rule.
@@ -2872,6 +2879,7 @@ Work handed to an engine.
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `exit` | boolean | no |  |
+| `reason` | null or [`ExitReason`](#exitreason) | no |  |
 | `run` | null or [`WorkItem`](#workitem) | no |  |
 
 ### `Worker`

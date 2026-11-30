@@ -191,6 +191,19 @@ class Client:
         except CereyanError:
             return False
 
+    def reachable(self) -> bool:
+        """``True`` when a cereyan server answers ``GET /api/health`` at all, even
+        unhealthy (503 while it cannot start engines); never raises. Commands use
+        this, so an operator can still reach a server that is in trouble."""
+        try:
+            body = self._request("GET", "/api/health")
+            # Another service on a port a stale server.json names is not ours.
+            return isinstance(body, dict) and "ok" in body
+        except ApiError as exc:
+            return exc.status == 503 and isinstance(exc.body, dict) and "ok" in exc.body
+        except CereyanError:
+            return False
+
     def server(self) -> dict:
         """``GET /api/server``: version, home, engines, auth state, and listeners."""
         return self._request("GET", "/api/server")
@@ -468,7 +481,7 @@ def default_client(home: str | None = None, token: str | None = None) -> Client:
     # Prefer the socket when the server needs a token we do not have.
     use_socket = bool(socket_path) and not resolved and os.path.exists(socket_path)
     client = Client(url, token=resolved, socket_path=socket_path if use_socket else None)
-    if not client.health():
+    if not client.reachable():
         raise ServerUnavailable(f"the server recorded in server.json ({client.base_url}) is not responding")
     if info.get("auth") and not use_socket:
         try:
