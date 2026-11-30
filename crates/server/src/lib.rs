@@ -58,6 +58,10 @@ pub struct ServeConfig {
     pub max_engines: usize,
     #[serde(default = "default_engine_max_runs")]
     pub engine_max_runs: u32,
+    /// Engine processes kept warm; `None` for the default, one per module
+    /// (`module_count`), at most twice the CPU count.
+    #[serde(default)]
+    pub warm_engines: Option<usize>,
     /// Distinct modules among the served flows that keep an engine (not
     /// isolated): each needs its own engine, so more of them than `max_engines`
     /// is warned about at startup. 0 when unknown.
@@ -407,6 +411,21 @@ impl Server {
                 if let Ok(n) = v.parse::<usize>() {
                     state.supervisor.set_max_engines(n);
                     state.mark_edited("server.max_engines");
+                }
+            }
+        }
+        // The same for warm engines, after the processors they may not go below.
+        let warm_default = state
+            .sources
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get("server.warm_engines")
+            .is_none_or(|s| s.source == "default");
+        if warm_default {
+            if let Ok(Some(v)) = state.store.kv_get("settings.warm_engines") {
+                if let Ok(n) = v.parse::<usize>() {
+                    state.supervisor.set_warm_engines(n);
+                    state.mark_edited("server.warm_engines");
                 }
             }
         }

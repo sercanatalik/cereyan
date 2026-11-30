@@ -41,6 +41,7 @@ fn bench_take_work(c: &mut Criterion) {
                 remote_ok: true,
                 prefer_worker: None,
                 prefer_until: 0,
+                holds_processor: true,
             })
             .collect(),
     );
@@ -63,6 +64,7 @@ fn bench_take_work(c: &mut Criterion) {
                     remote_ok: true,
                     prefer_worker: None,
                     prefer_until: 0,
+                    holds_processor: true,
                 });
                 next += 1;
             }
@@ -95,6 +97,7 @@ fn bench_remote_take_work(c: &mut Criterion) {
                 remote_ok: i % 3 == 0,
                 prefer_worker: None,
                 prefer_until: 0,
+                holds_processor: true,
             })
             .collect(),
     );
@@ -115,6 +118,7 @@ fn bench_remote_take_work(c: &mut Criterion) {
                     remote_ok: true,
                     prefer_worker: None,
                     prefer_until: 0,
+                    holds_processor: true,
                 });
                 next += 1;
             }
@@ -149,6 +153,7 @@ fn bench_take_work_own_module(c: &mut Criterion) {
         remote_ok: true,
         prefer_worker: None,
         prefer_until: 0,
+        holds_processor: true,
     };
     sup.enqueue_many((0..10_000i64).map(|i| run(i, i < 5_000)).collect());
     let k = key("etl");
@@ -208,6 +213,7 @@ fn take_work_while_scraped(c: &mut Criterion, pause: Option<std::time::Duration>
         remote_ok: true,
         prefer_worker: None,
         prefer_until: 0,
+        holds_processor: true,
     };
     sup.enqueue_many((0..10_000i64).map(|i| run(i, i < 5_000)).collect());
     let stop = Arc::new(AtomicBool::new(false));

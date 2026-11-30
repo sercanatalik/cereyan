@@ -583,6 +583,7 @@
             "current_run",
             "exit_reason",
             "exit_requested",
+            "holds_processor",
             "host",
             "id",
             "idle_secs",

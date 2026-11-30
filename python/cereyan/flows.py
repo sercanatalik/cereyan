@@ -179,6 +179,7 @@ class Flow:
         expected_duration: "float | timedelta | None" = None,
         overdue_factor: float | None = None,
         runs_on: str = "any",
+        holds_processor: bool = True,
     ) -> None:
         if not callable(fn):
             raise TypeError("@flow must decorate a callable")
@@ -230,6 +231,10 @@ class Flow:
         if runs_on not in ("any", "server"):
             raise ValueError(f"runs_on must be 'any' or 'server', not {runs_on!r}")
         self.runs_on = runs_on
+        if not holds_processor and isolated:
+            raise ValueError("holds_processor=False cannot be combined with isolated=True: an isolated "
+                             "flow's engine exits after its run, so it always takes a processor")
+        self.holds_processor = bool(holds_processor)
         if start_deadline is not None and float(start_deadline) < 0:
             raise ValueError("start_deadline must be zero or more seconds")
         self.start_deadline = float(start_deadline) if start_deadline is not None else None
@@ -329,6 +334,7 @@ class Flow:
             "expected_duration": self.expected_duration,
             "overdue_factor": self.overdue_factor,
             "runs_on": self.runs_on,
+            "holds_processor": self.holds_processor,
         }
 
     # -- parameters -------------------------------------------------------
@@ -478,6 +484,10 @@ def flow(
         runs_on (str): ``"any"`` (the default) lets a run execute on the server or on any remote
             worker whose code matches; ``"server"`` keeps every run on the server's machine, for
             flows that read or write files only the server has.
+        holds_processor (bool): ``True`` (the default) counts a running run against the server's
+            processors (``max_engines``). ``False`` lets runs of a flow that mostly waits, such as a
+            stream watcher that holds a run open, execute without taking one; each still needs a warm
+            engine. Not for CPU-heavy work, which would oversubscribe the CPUs. Not with ``isolated``.
 
     Returns:
         Flow: The flow wrapping ``fn``; call it like the original function.

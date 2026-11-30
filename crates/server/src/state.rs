@@ -462,10 +462,14 @@ impl AppState {
                             .map(|t| t <= now_micros())
                             .unwrap_or(true)
                     {
-                        let remote_ok =
-                            cereyan_core::FlowOptions::from_map(&flow.options).may_run_remotely();
-                        self.supervisor
-                            .enqueue_simple(run.id, flow.id, remote_ok, key);
+                        let options = cereyan_core::FlowOptions::from_map(&flow.options);
+                        self.supervisor.enqueue_simple(
+                            run.id,
+                            flow.id,
+                            options.may_run_remotely(),
+                            key,
+                            options.holds_processor(),
+                        );
                     }
                 }
                 StateType::Paused => {
@@ -489,7 +493,9 @@ impl AppState {
                             .unwrap_or(false);
                     if alive {
                         self.index.adopt_run(&run, key.clone());
-                        self.supervisor.adopt(&run, key);
+                        let holds =
+                            cereyan_core::FlowOptions::from_map(&flow.options).holds_processor();
+                        self.supervisor.adopt(&run, key, holds);
                     } else {
                         self.index.adopt_run(&run, key);
                         // Through the crash chain, so the run is retried (or

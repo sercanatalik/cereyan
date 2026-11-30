@@ -29,6 +29,7 @@ vi.mock("@/lib/live", () => ({
 
 const NOW = Date.now() * 1000;
 let count = 1;
+let warm = 1;
 let engines: { id: string; status: string; module: string; run_id: number | null; since_secs: number }[] = [];
 let inLine = true;
 const patches: unknown[] = [];
@@ -40,7 +41,17 @@ function json(body: unknown, status = 200) {
 
 function queue() {
   return {
-    processors: { count, cap: 8, source: "default", load: 0.25, items: engines },
+    processors: {
+      count,
+      cap: 8,
+      source: "default",
+      load: 0.25,
+      items: engines,
+      busy: engines.filter((e) => e.status === "running" || e.status === "draining").length,
+      warm: Math.max(warm, count),
+      warm_source: "default",
+      warm_cap_hint: 16,
+    },
     in_line: !inLine
       ? []
       : [
@@ -108,6 +119,7 @@ function queue() {
 
 beforeEach(() => {
   count = 1;
+  warm = 1;
   engines = [{ id: "e1", status: "running", module: "etl.orders", run_id: 40, since_secs: 65 }];
   inLine = true;
   patches.length = 0;
@@ -147,7 +159,8 @@ beforeEach(() => {
     if (p === "/api/settings" && method === "PATCH") {
       const body = await (request ? request.clone().json() : JSON.parse(String(init?.body)));
       patches.push(body);
-      count = body.max_engines;
+      if (body.max_engines !== undefined) count = body.max_engines;
+      if (body.warm_engines !== undefined) warm = body.warm_engines;
       return json({ max_engines: count, cpu_cap: 8, engine_saturation_risk: false, saturation_flows: [] });
     }
     if (p === "/api/settings")
@@ -180,7 +193,10 @@ test("reason text for each way a run waits", () => {
   expect(reasonText({ can_start: true, reason: null, position: 3 })).toBe("Ready");
   expect(reasonText({ can_start: false, reason: "resource:gpu", position: 1 })).toBe("Waiting for gpu");
   expect(reasonText({ can_start: false, reason: "max_concurrent", position: 2 })).toBe("At max_concurrent");
-  expect(reasonText({ can_start: false, reason: "no processor", position: 2 })).toBe("No free processor");
+  expect(reasonText({ can_start: false, reason: "no free processor", position: 2 })).toBe(
+    "No free processor",
+  );
+  expect(reasonText({ can_start: false, reason: "no warm engine", position: 2 })).toBe("No warm engine");
 });
 
 test("a waiting run says why and how many went ahead", async () => {
@@ -291,38 +307,59 @@ test("a running slot shows its run, flow and task; an idle one its module", asyn
   expect(idle).toHaveTextContent("Loaded: ml.pipeline");
 });
 
-test("removing a busy processor drains it with its run, and the slot goes once the run ends", async () => {
+test("removing a processor stops no engine: both keep running and the busy count says so", async () => {
   count = 2;
   engines = [
     { id: "e1", status: "running", module: "etl.orders", run_id: 40, since_secs: 12 },
     { id: "e2", status: "running", module: "etl.orders", run_id: 42, since_secs: 5 },
   ];
-  const client = mount("/queue");
+  mount("/queue");
   const card = await screen.findByTestId("processors-card");
   await within(card).findByText("Run #42");
-  // The server answers the smaller count by draining the second engine.
-  fetchMock.mockImplementationOnce(async (input: RequestInfo | URL, init?: RequestInit) => {
-    const request = input instanceof Request ? input : null;
-    const body = await (request ? request.clone().json() : JSON.parse(String(init?.body)));
-    patches.push(body);
-    count = body.max_engines;
-    engines = [engines[0], { ...engines[1], status: "draining" }];
-    return json({ max_engines: count, cpu_cap: 8, engine_saturation_risk: false, saturation_flows: [] });
-  });
   fireEvent.click(within(card).getByRole("button", { name: "Remove a processor" }));
   await waitFor(() => expect(patches).toEqual([{ max_engines: 1 }]));
-  await waitFor(() =>
-    expect(
-      within(card)
-        .getAllByTestId("processor-tile")
-        .map((t) => t.dataset.status),
-    ).toEqual(["running", "draining"]),
-  );
-  expect(within(card).getByText("Run #42")).toBeInTheDocument();
-  engines = [engines[0]];
-  await client.invalidateQueries({ queryKey: ["queue"] });
-  await waitFor(() => expect(within(card).getAllByTestId("processor-tile")).toHaveLength(1));
-  expect(within(card).queryByText("Run #42")).toBeNull();
+  await waitFor(() => expect(within(card).getByTestId("processor-count")).toHaveTextContent("1 / 8 CPUs"));
+  // Nothing drains: the second run finishes on its engine, and new runs wait for a processor.
+  expect(
+    within(card)
+      .getAllByTestId("processor-tile")
+      .map((t) => t.dataset.status),
+  ).toEqual(["running", "running"]);
+  expect(within(card).getByTestId("capacity-busy")).toHaveTextContent("2 of 1 processor busy");
+  expect(card).not.toHaveTextContent("draining");
+});
+
+test("warm engines are shown and changed next to processors, never below them", async () => {
+  count = 2;
+  warm = 3;
+  engines = [
+    { id: "e1", status: "running", module: "etl.orders", run_id: 40, since_secs: 12 },
+    { id: "e2", status: "idle", module: "ml.pipeline", run_id: null, since_secs: 300 },
+  ];
+  mount("/queue");
+  const card = await screen.findByTestId("processors-card");
+  expect(await within(card).findByTestId("warm-count")).toHaveTextContent("2 in use / 3");
+  fireEvent.click(within(card).getByRole("button", { name: "Add a warm engine" }));
+  await waitFor(() => expect(patches).toEqual([{ warm_engines: 4 }]));
+  await waitFor(() => expect(within(card).getByTestId("warm-count")).toHaveTextContent("2 in use / 4"));
+});
+
+test("a warm engine cannot be removed below the processors", async () => {
+  count = 2;
+  warm = 2;
+  mount("/queue");
+  const card = await screen.findByTestId("processors-card");
+  expect(
+    await within(card).findByRole("button", { name: "Remove a warm engine (not below the processors)" }),
+  ).toBeDisabled();
+  expect(within(card).queryByTestId("warm-memory-note")).toBeNull();
+});
+
+test("warm engines above twice the CPUs carry a memory note", async () => {
+  warm = 17;
+  mount("/queue");
+  const card = await screen.findByTestId("processors-card");
+  expect(await within(card).findByTestId("warm-memory-note")).toHaveTextContent("watch memory");
 });
 
 test("the saturation warning offers to add a processor", async () => {
@@ -379,13 +416,12 @@ test("with nothing in line, Ready to start says so and Starting later still list
   );
 });
 
-test("How the queue works is closed by default and says removing a processor lets its run finish", async () => {
+test("How the queue works is closed by default and says removing a processor stops nothing", async () => {
   mount("/queue");
   const explainer = await screen.findByTestId("queue-explainer");
   expect(explainer.tagName).toBe("DETAILS");
   expect(explainer).not.toHaveAttribute("open");
   expect(within(explainer).getByText("How the queue works").tagName).toBe("SUMMARY");
-  expect(explainer).toHaveTextContent(
-    "Removing a processor never interrupts a run: it finishes its current run",
-  );
+  expect(explainer).toHaveTextContent("Removing a processor never stops a run or an engine");
+  expect(explainer).toHaveTextContent("Warm engines are the engine processes kept ready");
 });

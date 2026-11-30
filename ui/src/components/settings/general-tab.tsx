@@ -264,7 +264,7 @@ export function GeneralTab() {
           <div className="text-xs text-muted-foreground">
             Catch-up {s?.catchup_default} ·{" "}
             <Link to="/queue" className="underline">
-              processors {s?.max_engines} of {s?.cpu_cap}
+              processors {s?.max_engines} of {s?.cpu_cap} · warm engines {s?.warm_engines}
             </Link>{" "}
             · engine max runs {s?.engine_max_runs}
           </div>

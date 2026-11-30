@@ -1290,6 +1290,10 @@
           "exit_requested": {
             "type": "boolean"
           },
+          "holds_processor": {
+            "description": "False while it runs a run of a `holds_processor=False` flow.",
+            "type": "boolean"
+          },
           "host": {
             "description": "`server`, or the worker's name.",
             "type": "string"
@@ -1365,7 +1369,8 @@
           "status",
           "polled",
           "host",
-          "slot"
+          "slot",
+          "holds_processor"
         ],
         "type": "object"
       },
@@ -1967,6 +1972,14 @@
           "has_crash_hooks": {
             "default": false,
             "type": "boolean"
+          },
+          "holds_processor": {
+            "default": null,
+            "description": "`Some(false)`: runs execute without taking a processor. Read through\n[`FlowOptions::holds_processor`], which defaults to true.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "isolated": {
             "default": false,
@@ -2858,6 +2871,11 @@
       },
       "Processors": {
         "properties": {
+          "busy": {
+            "description": "The server's runs (and jobs) holding a processor now.",
+            "minimum": 0,
+            "type": "integer"
+          },
           "cap": {
             "description": "The most `count` may be: this machine's CPU count.",
             "minimum": 0,
@@ -2892,12 +2910,30 @@
           "source": {
             "description": "Where `count` came from: `flag`, `toml`, `settings`, or `default`.",
             "type": "string"
+          },
+          "warm": {
+            "description": "Engine processes the server keeps warm, idle or busy: at least `count`.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "warm_cap_hint": {
+            "description": "Above this many warm engines the server warns: twice the CPU count.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "warm_source": {
+            "description": "Where `warm` came from: `flag`, `toml`, `settings`, or `default`.",
+            "type": "string"
           }
         },
         "required": [
           "count",
           "cap",
           "source",
+          "busy",
+          "warm",
+          "warm_source",
+          "warm_cap_hint",
           "hosts",
           "items"
         ],
@@ -5068,6 +5104,20 @@
             "format": "int64",
             "minimum": 0,
             "type": "integer"
+          },
+          "warm_cap_hint": {
+            "description": "Above this many warm engines the server warns: twice the CPU count.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "warm_engines": {
+            "description": "Engine processes kept warm, idle or busy; at least `max_engines`.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "warm_engines_source": {
+            "description": "Where `warm_engines` came from: `flag`, `toml`, `settings`, or `default`\n(one per served module, at most twice the CPU count).",
+            "type": "string"
           }
         },
         "required": [
@@ -5084,6 +5134,9 @@
           "max_engines",
           "max_engines_source",
           "cpu_cap",
+          "warm_engines",
+          "warm_engines_source",
+          "warm_cap_hint",
           "engine_max_runs",
           "crash_retries_default",
           "catchup_default",
@@ -5187,6 +5240,14 @@
             "description": "UI title; an empty string removes `[ui] title` and restores `cereyan`.",
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "warm_engines": {
+            "description": "Engine processes kept warm: at least 1, raised to `max_engines` if\nlower, applied at once (idle engines exit first when lowered) and\nwritten under `[server]`. Applied after `max_engines`.",
+            "format": "int64",
+            "type": [
+              "integer",
               "null"
             ]
           }

@@ -307,6 +307,9 @@ pub struct FlowOptions {
     pub start_deadline: Option<f64>,
     /// `any` (the default: the server or any matching worker) or `server`.
     pub runs_on: Option<String>,
+    /// `Some(false)`: runs execute without taking a processor. Read through
+    /// [`FlowOptions::holds_processor`], which defaults to true.
+    pub holds_processor: Option<bool>,
     /// At most one run per key at a time; see `UniqueSpec`.
     pub unique: Option<UniqueSpec>,
     /// Seconds a Completed run may be old before the flow is stale.
@@ -374,6 +377,11 @@ impl FlowOptions {
     /// Whether runs of the flow may execute on a remote worker.
     pub fn may_run_remotely(&self) -> bool {
         self.runs_on.as_deref() != Some("server")
+    }
+
+    /// Whether a running run of the flow counts against the processors.
+    pub fn holds_processor(&self) -> bool {
+        self.holds_processor.unwrap_or(true)
     }
 
     pub fn from_map(map: &Map<String, Value>) -> FlowOptions {
@@ -700,4 +708,23 @@ pub struct RuleFiring {
     pub timestamp: Micros,
     #[cfg_attr(feature = "openapi", schema(value_type = Vec<Object>))]
     pub outcomes: Vec<Value>,
+}
+
+#[cfg(test)]
+mod flow_options_tests {
+    use super::*;
+
+    #[test]
+    fn a_flow_holds_a_processor_unless_it_says_otherwise() {
+        assert!(FlowOptions::default().holds_processor(), "default");
+        assert!(
+            FlowOptions::from_map(&Map::new()).holds_processor(),
+            "options without the key"
+        );
+        let mut map = Map::new();
+        map.insert("holds_processor".into(), Value::Bool(false));
+        assert!(!FlowOptions::from_map(&map).holds_processor());
+        map.insert("holds_processor".into(), Value::Bool(true));
+        assert!(FlowOptions::from_map(&map).holds_processor());
+    }
 }

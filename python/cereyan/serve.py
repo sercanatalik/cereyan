@@ -516,6 +516,7 @@ def engine_module_count(flows) -> int:
 
 def serve(directory: str | None = None, *, host: str | None = None, port: int | None = None,
           max_engines: int | None = None, engine_max_runs: int | None = None, open_browser: bool | None = None,
+          warm_engines: int | None = None,
           discover: bool = True, quiet: bool = False, ready=None, crash_retries: int | None = None,
           token: str | None = None, socket: str | None = None, app_host: str | None = None,
           app_port: int | None = None, app_token: str | None = None, app_socket: str | None = None,
@@ -625,6 +626,12 @@ def serve(directory: str | None = None, *, host: str | None = None, port: int | 
         (max_engines or None, "flag", "--max-engines or app.serve(max_engines=)"),
         (settings.get("max_engines") or None, "toml", "[server] max_engines"),
     ), 1)
+    # warm_engines: the argument, then [server]; unset means the server's
+    # default (one per module, capped), so its source is recorded as default.
+    warm, sources["server.warm_engines"] = _first((
+        (warm_engines or None, "flag", "--warm-engines or app.serve(warm_engines=)"),
+        (settings.get("warm_engines") or None, "toml", "[server] warm_engines"),
+    ), None)
     engine_runs, sources["server.engine_max_runs"] = _first((
         (engine_max_runs or None, "flag", "--engine-max-runs or app.serve(engine_max_runs=)"),
         (settings.get("engine_max_runs") or None, "toml", "[server] engine_max_runs"),
@@ -645,6 +652,7 @@ def serve(directory: str | None = None, *, host: str | None = None, port: int | 
         "served_dir": directory,
         "python": sys.executable,
         "max_engines": int(engines),
+        "warm_engines": int(warm) if warm is not None else None,
         "engine_max_runs": int(engine_runs),
         # Each module needs its own engine; the server warns when the pool is smaller.
         "module_count": engine_module_count(flows),

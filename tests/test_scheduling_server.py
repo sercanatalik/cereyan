@@ -623,7 +623,7 @@ def test_priority_orders_dispatch_without_preemption(isolated_home, sched_dir):
         low = start(srv, "normal")
         high = start(srv, "urgent")
         waiting = srv.wait_run(high["id"], timeout=10, until=lambda r: r["state"]["name"] == "AwaitingResource")
-        assert waiting["state"]["message"] == "no engine slot"
+        assert waiting["state"]["message"] == "no free processor"
         assert c.get_run(busy["id"])["state"]["type"] == "Running"
         high_done = srv.wait_run(high["id"], timeout=30)
         low_done = srv.wait_run(low["id"], timeout=30)

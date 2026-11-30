@@ -122,9 +122,10 @@ def test_the_server_warns_when_modules_outnumber_engines(isolated_home, tmp_path
     d = tmp_path / "many"
     d.mkdir()
     write_modules(d, 3)
-    srv = start(isolated_home, d, max_engines=2)
+    # Warm engines default to one per module, so only a smaller setting warns.
+    srv = start(isolated_home, d, max_engines=1, extra=["--warm-engines", "2"])
     try:
-        assert "3 flow modules share 2 engine(s)" in srv.read_log()
+        assert "3 flow modules share 2 warm engine(s)" in srv.read_log()
     finally:
         srv.stop()
 

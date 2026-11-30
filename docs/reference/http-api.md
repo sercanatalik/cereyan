@@ -1675,6 +1675,7 @@ the `engines` of `GET /api/server` and the MCP `server_health` tool.
 | `current_run` | integer or null (int64) | no |  |
 | `exit_reason` | null or [`ExitReason`](#exitreason) | no |  |
 | `exit_requested` | boolean | yes |  |
+| `holds_processor` | boolean | yes | False while it runs a run of a `holds_processor=False` flow. |
 | `host` | string | yes | `server`, or the worker's name. |
 | `id` | string | yes |  |
 | `idle_secs` | integer or null (int64) | no | Seconds since it became idle, when it has no run. |
@@ -1860,6 +1861,7 @@ Flow-level options declared in Python and stored as JSON on the flow row.
 | `fresh_within` | number or null (double) | no | Seconds a Completed run may be old before the flow is stale. |
 | `has_bulk_complete` | boolean | no |  |
 | `has_crash_hooks` | boolean | no |  |
+| `holds_processor` | boolean or null | no | `Some(false)`: runs execute without taking a processor. Read through [`FlowOptions::holds_processor`], which defaults to true. |
 | `isolated` | boolean | no |  |
 | `log_prints` | boolean | no |  |
 | `max_concurrent` | integer or null (int64) | no |  |
@@ -2114,12 +2116,16 @@ Type: any.
 
 | Field | Type | Required | Description |
 |---|---|---|---|
+| `busy` | integer | yes | The server's runs (and jobs) holding a processor now. |
 | `cap` | integer | yes | The most `count` may be: this machine's CPU count. |
 | `count` | integer | yes | Engines that may run at once. |
 | `hosts` | [`HostTotals`](#hosttotals)[] | yes | Processors per host: the server first, then each worker. |
 | `items` | [`EngineView`](#engineview)[] | yes |  |
 | `load` | number or null (double) | no | The one-minute load average over the CPU count (1.0 is every CPU busy); absent where the platform does not report one. |
 | `source` | string | yes | Where `count` came from: `flag`, `toml`, `settings`, or `default`. |
+| `warm` | integer | yes | Engine processes the server keeps warm, idle or busy: at least `count`. |
+| `warm_cap_hint` | integer | yes | Above this many warm engines the server warns: twice the CPU count. |
+| `warm_source` | string | yes | Where `warm` came from: `flag`, `toml`, `settings`, or `default`. |
 
 ### `ProjectPreview`
 
@@ -2618,6 +2624,9 @@ A stored schedule row: the schedule itself plus policy and bookkeeping.
 | `title` | string | yes | UI title in effect: `[ui] title` from cereyan.toml, or `cereyan`. |
 | `version` | string | yes |  |
 | `wal_bytes` | integer (int64) | yes |  |
+| `warm_cap_hint` | integer | yes | Above this many warm engines the server warns: twice the CPU count. |
+| `warm_engines` | integer | yes | Engine processes kept warm, idle or busy; at least `max_engines`. |
+| `warm_engines_source` | string | yes | Where `warm_engines` came from: `flag`, `toml`, `settings`, or `default` (one per served module, at most twice the CPU count). |
 
 ### `SettingsPatch`
 
@@ -2634,6 +2643,7 @@ A stored schedule row: the schedule itself plus policy and bookkeeping.
 | `retain_failed_runs_days` | integer or null (int64) | no |  |
 | `retain_runs_days` | integer or null (int64) | no |  |
 | `title` | string or null | no | UI title; an empty string removes `[ui] title` and restores `cereyan`. |
+| `warm_engines` | integer or null (int64) | no | Engine processes kept warm: at least 1, raised to `max_engines` if lower, applied at once (idle engines exit first when lowered) and written under `[server]`. Applied after `max_engines`. |
 
 ### `SkipBody`
 

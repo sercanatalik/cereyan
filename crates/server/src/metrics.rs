@@ -233,6 +233,20 @@ fn resource_lines(out: &mut String, rows: &[crate::supervisor::ResourceRow]) {
     }
 }
 
+/// Local engines holding a processor, from the same snapshot as the other
+/// engine gauges: a run (running or draining) or a job (running with no run)
+/// of a flow that holds one.
+pub(crate) fn processors_busy_of(engines: &[crate::supervisor::EngineInfo]) -> usize {
+    engines
+        .iter()
+        .filter(|e| {
+            e.host == "server"
+                && e.holds_processor
+                && (e.current_run.is_some() || e.status == "running")
+        })
+        .count()
+}
+
 /// The pool counters and gauges, and the late-run gauges. `resident` is the
 /// summed resident memory of local engines, `None` when it could not be read
 /// (the line is then left out); `late_oldest_secs` is how long the
@@ -419,13 +433,37 @@ pub fn render(state: &AppState) -> String {
         &mut out,
         "cereyan_engines_max",
         "gauge",
-        "Size of the engine pool.",
+        "Processors: runs that hold a processor and may execute at once (max_engines).",
     );
     line(
         &mut out,
         "cereyan_engines_max",
         &[],
         state.supervisor.max_engines(),
+    );
+    header(
+        &mut out,
+        "cereyan_warm_engines_max",
+        "gauge",
+        "Engine processes that may exist, idle or busy (warm_engines).",
+    );
+    line(
+        &mut out,
+        "cereyan_warm_engines_max",
+        &[],
+        state.supervisor.warm_engines(),
+    );
+    header(
+        &mut out,
+        "cereyan_processors_busy",
+        "gauge",
+        "Runs and jobs holding a processor now.",
+    );
+    line(
+        &mut out,
+        "cereyan_processors_busy",
+        &[],
+        processors_busy_of(engines),
     );
     // Memory is read with the supervisor lock released: one /proc read or
     // syscall per local engine.

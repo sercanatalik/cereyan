@@ -131,6 +131,22 @@ def _same_file(a: str, b: str) -> bool:
     return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
 
 
+def _cpu_count() -> int:
+    """CPUs this process may use, as the server counts them."""
+    try:
+        return len(os.sched_getaffinity(0)) or 1
+    except AttributeError:
+        return os.cpu_count() or 1
+
+
+def _positive_int(value, default):
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return default
+    return n if n >= 1 else default
+
+
 def check_directory(directory: str, now: datetime | str | None = None) -> dict[str, Any]:
     """Import ``directory`` as ``cereyan serve`` would and report on it.
 
@@ -175,19 +191,22 @@ def check_directory(directory: str, now: datetime | str | None = None) -> dict[s
     totals = resource_totals(directory)
     sources = _resolve_sources(flows)
 
-    # Every module needs its own engine; fewer engines than modules means
-    # engines are stopped and started to make room for each other.
+    # Every module needs a warm engine of its own; fewer warm engines than
+    # modules means engines are stopped and started to make room for each other.
     engine_modules = engine_module_count(flows)
-    try:
-        max_engines = int((load_project_config(directory).get("server") or {}).get("max_engines") or 1)
-    except (TypeError, ValueError):
-        max_engines = 1
-    if engine_modules > max_engines:
+    server_table = load_project_config(directory).get("server") or {}
+    processors = _positive_int(server_table.get("max_engines"), 1)
+    configured = _positive_int(server_table.get("warm_engines"), None)
+    cpus = _cpu_count()
+    warm = max(configured if configured is not None else min(engine_modules, 2 * cpus), min(processors, cpus), 1)
+    if engine_modules > warm:
+        where = ("[server] warm_engines in cereyan.toml" if configured is not None
+                 else f"the default warm engines (one per module, at most twice this machine's {cpus} CPUs)")
         findings.append(_finding(
             "warning", "engines",
-            f"{engine_modules} flow modules share {max_engines} engine(s): [server] max_engines in cereyan.toml "
-            f"(or the default of 1) is below the number of modules, so engines will be stopped and started to "
-            f"make room for each other. Raise it to at least {engine_modules}; --max-engines overrides it at serve time",
+            f"{engine_modules} flow modules share {warm} warm engine(s): {where} is below the number of modules, "
+            f"so engines will be stopped and started to make room for each other. Set [server] warm_engines to "
+            f"at least {engine_modules}; --warm-engines overrides it at serve time",
         ))
 
     flow_reports: list[dict[str, Any]] = []

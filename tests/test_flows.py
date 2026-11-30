@@ -247,3 +247,26 @@ def test_task_wrapping_asyncio_run_is_recorded(store):
     tasks = json.loads(store.task_runs(run["id"]))
     assert [t["dynamic_key"] for t in tasks] == ["fetch-0"]
     assert tasks[0]["state"]["type"] == "Completed"
+
+
+def test_holds_processor_defaults_on_and_round_trips():
+    app = App("procs")
+
+    @app.flow
+    def busy():
+        pass
+
+    @app.flow(holds_processor=False)
+    def watcher():
+        pass
+
+    assert busy.options["holds_processor"] is True
+    assert watcher.options["holds_processor"] is False
+
+
+def test_holds_processor_false_is_not_for_isolated_flows():
+    app = App("procs")
+    with pytest.raises(ValueError, match="holds_processor=False cannot be combined with isolated=True"):
+        @app.flow(holds_processor=False, isolated=True)
+        def once():
+            pass

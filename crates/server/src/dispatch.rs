@@ -176,6 +176,7 @@ pub fn enqueue_run(state: &Arc<AppState>, run: &Run, flow: &Flow, not_before: Op
         not_before,
         flow_id: flow.id,
         remote_ok: options.may_run_remotely(),
+        holds_processor: options.holds_processor(),
         prefer_worker,
         prefer_until: cereyan_core::now_micros() + STICKY_MICROS,
     });
@@ -843,6 +844,47 @@ mod priority_tests {
             .into_iter()
             .find(|f| f.name == name)
             .expect("the flow is registered")
+    }
+
+    /// A flow's `holds_processor` reaches the run it queues.
+    #[test]
+    fn a_queued_run_carries_whether_it_holds_a_processor() {
+        let dir = TempDir::new().unwrap();
+        let state = state_with_flows(&dir, &[("p", "etl", None, None)]);
+        let mut opts = serde_json::Map::new();
+        opts.insert("holds_processor".into(), serde_json::json!(false));
+        state
+            .store
+            .upsert_flow_full(cereyan_store::UpsertFlow {
+                project: "p".into(),
+                name: "watcher".into(),
+                module: "m".into(),
+                source_dir: "/tmp".into(),
+                description: None,
+                tags: "[]".into(),
+                parameter_schema: "{}".into(),
+                options: serde_json::Value::Object(opts).to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        for (name, expected) in [("watcher", false), ("etl", true)] {
+            let flow = upstream_of(&state, name);
+            let (id, _) = state
+                .store
+                .create_run_full(cereyan_store::CreateRun {
+                    flow_id: flow.id,
+                    name: format!("r-{name}"),
+                    parameters: "{}".into(),
+                    tags: "[]".into(),
+                    created_by: "test".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            let run = state.store.get_run(id).unwrap().unwrap();
+            enqueue_run(&state, &run, &flow, None);
+            let item = state.supervisor.queued_item(id).expect("queued");
+            assert_eq!(item.holds_processor, expected, "{name}");
+        }
     }
 
     /// A run takes its own priority when nothing depends on it.

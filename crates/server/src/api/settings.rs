@@ -32,6 +32,13 @@ pub struct Settings {
     pub max_engines_source: String,
     /// The most `max_engines` may be: this machine's CPU count.
     pub cpu_cap: usize,
+    /// Engine processes kept warm, idle or busy; at least `max_engines`.
+    pub warm_engines: usize,
+    /// Where `warm_engines` came from: `flag`, `toml`, `settings`, or `default`
+    /// (one per served module, at most twice the CPU count).
+    pub warm_engines_source: String,
+    /// Above this many warm engines the server warns: twice the CPU count.
+    pub warm_cap_hint: usize,
     pub engine_max_runs: u32,
     pub crash_retries_default: i64,
     pub catchup_default: String,
@@ -86,6 +93,11 @@ pub struct SettingsPatch {
     /// applied at once and written under `[server]`.
     #[serde(default)]
     pub max_engines: Option<i64>,
+    /// Engine processes kept warm: at least 1, raised to `max_engines` if
+    /// lower, applied at once (idle engines exit first when lowered) and
+    /// written under `[server]`. Applied after `max_engines`.
+    #[serde(default)]
+    pub warm_engines: Option<i64>,
     /// UI title; an empty string removes `[ui] title` and restores `cereyan`.
     #[serde(default)]
     pub title: Option<String>,
@@ -187,6 +199,14 @@ pub async fn get_settings(State(state): State<Arc<AppState>>) -> Json<Settings> 
             .get("server.max_engines")
             .map_or_else(|| "default".into(), |s| s.source.clone()),
         cpu_cap: state.supervisor.cpu_cap,
+        warm_engines: state.supervisor.warm_engines(),
+        warm_engines_source: state
+            .sources
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get("server.warm_engines")
+            .map_or_else(|| "default".into(), |s| s.source.clone()),
+        warm_cap_hint: state.supervisor.warm_cap_hint(),
         engine_max_runs: state.config.engine_max_runs,
         crash_retries_default: state
             .crash_retries_default
@@ -234,6 +254,7 @@ fn persist_toml(
     defaults: &[(&str, Option<i64>)],
     title: Option<&str>,
     max_engines: Option<i64>,
+    warm_engines: Option<i64>,
 ) -> Result<(), String> {
     let Some(dir) = &state.config.served_dir else {
         return Ok(());
@@ -267,12 +288,13 @@ fn persist_toml(
             }
         }
     }
-    if let Some(n) = max_engines {
+    for (key, value) in [("max_engines", max_engines), ("warm_engines", warm_engines)] {
+        let Some(n) = value else { continue };
         let table = doc
             .entry("server")
             .or_insert_with(|| toml::Value::Table(toml::Table::new()));
         if let toml::Value::Table(t) = table {
-            t.insert("max_engines".into(), toml::Value::Integer(n));
+            t.insert(key.into(), toml::Value::Integer(n));
         }
     }
     match title {
@@ -315,6 +337,11 @@ pub async fn patch_settings(
                 "max_engines must be between 1 and {cap}, this machine's CPU count"
             )));
         }
+    }
+    if body.warm_engines.is_some_and(|n| n < 1) {
+        return Err(ApiError::Unprocessable(
+            "warm_engines must be at least 1".into(),
+        ));
     }
     if let Some(resources) = &body.resources {
         if resources.values().any(|v| *v < 0.0) {
@@ -387,6 +414,17 @@ pub async fn patch_settings(
         let _ = state.store.kv_set("settings.max_engines", &n.to_string());
         state.mark_edited("server.max_engines");
     }
+    // After max_engines, so a request raising both is not clamped to the old one.
+    let warm_engines = body.warm_engines.map(|n| {
+        state.supervisor.set_warm_engines(n as usize);
+        state.supervisor.ensure_capacity(&state);
+        let applied = state.supervisor.warm_engines();
+        let _ = state
+            .store
+            .kv_set("settings.warm_engines", &applied.to_string());
+        state.mark_edited("server.warm_engines");
+        applied as i64
+    });
     if let Some(t) = title {
         *state.title.write().unwrap_or_else(|e| e.into_inner()) = t;
         state.mark_edited("ui.title");
@@ -406,6 +444,7 @@ pub async fn patch_settings(
         ],
         body.title.as_deref().map(str::trim),
         body.max_engines,
+        warm_engines,
     )
     .map_err(ApiError::Internal)?;
     Ok(get_settings(State(state)).await)

@@ -27,6 +27,14 @@ pub struct Processors {
     pub cap: usize,
     /// Where `count` came from: `flag`, `toml`, `settings`, or `default`.
     pub source: String,
+    /// The server's runs (and jobs) holding a processor now.
+    pub busy: usize,
+    /// Engine processes the server keeps warm, idle or busy: at least `count`.
+    pub warm: usize,
+    /// Where `warm` came from: `flag`, `toml`, `settings`, or `default`.
+    pub warm_source: String,
+    /// Above this many warm engines the server warns: twice the CPU count.
+    pub warm_cap_hint: usize,
     /// Processors per host: the server first, then each worker.
     pub hosts: Vec<HostTotals>,
     /// The one-minute load average over the CPU count (1.0 is every CPU busy);
@@ -257,17 +265,25 @@ pub async fn get_queue(State(state): State<Arc<AppState>>) -> ApiResult<Json<Que
             })
         })
         .collect();
-    let source = state
-        .sources
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .get("server.max_engines")
-        .map_or_else(|| "default".into(), |s| s.source.clone());
+    let source_of = |key: &str| {
+        state
+            .sources
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .map_or_else(|| "default".into(), |s| s.source.clone())
+    };
+    let source = source_of("server.max_engines");
+    let warm_source = source_of("server.warm_engines");
     Ok(Json(QueueView {
         processors: Processors {
             count: sup.max_engines(),
             cap: sup.cpu_cap,
             source,
+            busy: sup.processors_busy(),
+            warm: sup.warm_engines(),
+            warm_source,
+            warm_cap_hint: sup.warm_cap_hint(),
             hosts: {
                 let mut hosts = vec![HostTotals {
                     host: "server".into(),

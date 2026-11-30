@@ -421,6 +421,7 @@ pub fn enqueue_all(state: &Arc<AppState>, backfill_id: i64, flow: &Flow, skip_va
                 not_before: None,
                 flow_id: flow.id,
                 remote_ok: options.may_run_remotely(),
+                holds_processor: options.holds_processor(),
                 prefer_worker: None,
                 prefer_until: 0,
             });

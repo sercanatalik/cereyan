@@ -1923,6 +1923,8 @@ export interface components {
             current_run?: number | null;
             exit_reason?: null | components["schemas"]["ExitReason"];
             exit_requested: boolean;
+            /** @description False while it runs a run of a `holds_processor=False` flow. */
+            holds_processor: boolean;
             /** @description `server`, or the worker's name. */
             host: string;
             id: string;
@@ -2164,6 +2166,12 @@ export interface components {
             has_bulk_complete: boolean;
             /** @default false */
             has_crash_hooks: boolean;
+            /**
+             * @description `Some(false)`: runs execute without taking a processor. Read through
+             *     [`FlowOptions::holds_processor`], which defaults to true.
+             * @default null
+             */
+            holds_processor: boolean | null;
             /** @default false */
             isolated: boolean;
             /** @default false */
@@ -2492,6 +2500,8 @@ export interface components {
             timezone: string;
         };
         Processors: {
+            /** @description The server's runs (and jobs) holding a processor now. */
+            busy: number;
             /** @description The most `count` may be: this machine's CPU count. */
             cap: number;
             /** @description Engines that may run at once. */
@@ -2507,6 +2517,12 @@ export interface components {
             load?: number | null;
             /** @description Where `count` came from: `flag`, `toml`, `settings`, or `default`. */
             source: string;
+            /** @description Engine processes the server keeps warm, idle or busy: at least `count`. */
+            warm: number;
+            /** @description Above this many warm engines the server warns: twice the CPU count. */
+            warm_cap_hint: number;
+            /** @description Where `warm` came from: `flag`, `toml`, `settings`, or `default`. */
+            warm_source: string;
         };
         /** @description A fire past the look-ahead, computed from the schedule; no run exists for it yet. */
         ProjectedFire: {
@@ -3260,6 +3276,15 @@ export interface components {
             version: string;
             /** Format: int64 */
             wal_bytes: number;
+            /** @description Above this many warm engines the server warns: twice the CPU count. */
+            warm_cap_hint: number;
+            /** @description Engine processes kept warm, idle or busy; at least `max_engines`. */
+            warm_engines: number;
+            /**
+             * @description Where `warm_engines` came from: `flag`, `toml`, `settings`, or `default`
+             *     (one per served module, at most twice the CPU count).
+             */
+            warm_engines_source: string;
         };
         SettingsPatch: {
             /** Format: int64 */
@@ -3289,6 +3314,13 @@ export interface components {
             retain_runs_days?: number | null;
             /** @description UI title; an empty string removes `[ui] title` and restores `cereyan`. */
             title?: string | null;
+            /**
+             * Format: int64
+             * @description Engine processes kept warm: at least 1, raised to `max_engines` if
+             *     lower, applied at once (idle engines exit first when lowered) and
+             *     written under `[server]`. Applied after `max_engines`.
+             */
+            warm_engines?: number | null;
         };
         SkipBody: {
             /** @description Who asked: `ui` or `api` (the default). */

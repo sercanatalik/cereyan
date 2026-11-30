@@ -136,6 +136,11 @@ pub struct Engine {
     /// When the engine last became idle: its start, or the end of its last run.
     /// The eviction victim is the one idle longest.
     pub idle_since: Instant,
+    /// Executing a job (a hook or a backfill prefilter): busy until it asks
+    /// for work again.
+    pub on_job: bool,
+    /// Whether its current run counts against the processors; true when idle.
+    pub holds_processor: bool,
 }
 
 /// Why an engine was told to exit. Sent to the engine with `exit` and logged.
@@ -209,14 +214,52 @@ pub fn debug_enabled() -> bool {
 /// The startup warning when the served modules need more engines than the
 /// pool holds: each module needs its own engine, so some are stopped and
 /// started to make room for others.
-pub fn sizing_warning(modules: usize, max_engines: usize) -> Option<String> {
-    (modules > max_engines).then(|| {
+pub fn sizing_warning(modules: usize, warm_engines: usize) -> Option<String> {
+    (modules > warm_engines).then(|| {
         format!(
-            "cereyan: {modules} flow modules share {max_engines} engine(s) (max_engines); engines will be \
-             stopped and started to make room for each other. Raise max_engines to at least {modules}, or \
+            "cereyan: {modules} flow modules share {warm_engines} warm engine(s) (warm_engines); engines will be \
+             stopped and started to make room for each other. Raise warm_engines to at least {modules}, or \
              see https://sercanatalik.github.io/cereyan/concepts/engines-and-home/#processors-and-the-queue"
         )
     })
+}
+
+/// The startup warning for a configured `warm_engines` above twice the CPU
+/// count: allowed, since idle engines cost memory rather than CPU, but worth
+/// watching.
+pub fn warm_memory_warning(configured: Option<usize>, cpu: usize) -> Option<String> {
+    configured.filter(|w| *w > 2 * cpu).map(|w| {
+        format!(
+            "cereyan: warm_engines {w} is above twice this machine's {cpu} CPUs; each idle engine is \
+             a Python process, so watch memory (cereyan_engines_resident_bytes)"
+        )
+    })
+}
+
+/// Warm engines in force: the configured value, else one per module capped at
+/// twice the CPU count; never fewer than the processors or 1.
+pub fn resolve_warm_engines(
+    configured: Option<usize>,
+    module_count: usize,
+    processors: usize,
+    cpu: usize,
+) -> usize {
+    configured
+        .unwrap_or_else(|| module_count.min(2 * cpu))
+        .max(processors)
+        .max(1)
+}
+
+/// A run that could start waits for a processor: all are busy.
+pub const NO_FREE_PROCESSOR: &str = "no free processor";
+/// A run that could start waits for an engine: warm engines are all in use
+/// and none can be asked to make room.
+pub const NO_WARM_ENGINE: &str = "no warm engine";
+
+/// Whether a waiting reason is about the pool rather than a resource: no
+/// `waiting for` prefix, no `resource.exhausted` event.
+fn is_slot_reason(reason: &str) -> bool {
+    reason == NO_FREE_PROCESSOR || reason == NO_WARM_ENGINE
 }
 
 /// How long an engine that left the pool may take to exit before it is killed.
@@ -361,16 +404,36 @@ type SpillRequest = (EngineKey, usize, Vec<i64>);
 #[derive(Debug)]
 struct Demand {
     key: EngineKey,
+    /// Runs (and jobs) waiting, all of them.
     pending: usize,
+    /// Of those, runs that hold no processor while they execute.
+    pending_free: usize,
     /// Flows of those runs that a worker may take.
     remote_flows: Vec<i64>,
 }
 
+/// A module's local engines, for sizing it: see [`Inner::key_engines`].
+#[derive(Default, Debug, Clone, Copy)]
+struct KeyEngines {
+    have: usize,
+    busy_held: usize,
+    busy_free: usize,
+}
+
 impl Demand {
+    /// Engines worth having for this module, busy ones included: no more of
+    /// those serving runs that hold a processor than can execute at once,
+    /// plus one per run that holds none.
+    fn wanted_engines(&self, processors: usize, k: KeyEngines) -> usize {
+        let held = self.pending - self.pending_free;
+        (held + k.busy_held).min(processors) + self.pending_free + k.busy_free
+    }
+
     fn new(key: EngineKey) -> Demand {
         Demand {
             key,
             pending: 0,
+            pending_free: 0,
             remote_flows: Vec::new(),
         }
     }
@@ -414,7 +477,14 @@ impl Engine {
             slot: 0,
             exit_reason: None,
             idle_since: Instant::now(),
+            on_job: false,
+            holds_processor: true,
         }
+    }
+
+    /// Executing a run or a job: not available, not evictable.
+    pub fn is_busy(&self) -> bool {
+        self.current_run.is_some() || self.on_job
     }
 
     /// Ask the engine to exit at its next poll, for `reason`.
@@ -428,6 +498,7 @@ impl Engine {
         match (self.current_run, self.drained_at, self.polled) {
             (Some(_), Some(_), _) => "draining",
             (Some(_), None, _) => "running",
+            (None, _, _) if self.on_job => "running",
             (None, _, false) => "starting",
             (None, _, true) => "idle",
         }
@@ -480,6 +551,8 @@ pub struct EngineInfo {
     pub idle_secs: Option<u64>,
     /// Why it was told to exit, when it was.
     pub exit_reason: Option<ExitReason>,
+    /// False while it runs a run of a `holds_processor=False` flow.
+    pub holds_processor: bool,
 }
 
 /// An engine process that left the pool and is not reaped yet.
@@ -558,6 +631,9 @@ pub struct QueuedRun {
     /// `prefer_until` (microseconds), then any host may take it.
     pub prefer_worker: Option<i64>,
     pub prefer_until: i64,
+    /// Whether the run counts against the processors while it executes
+    /// (`@flow(holds_processor=False)` says no).
+    pub holds_processor: bool,
 }
 
 impl QueuedRun {
@@ -861,17 +937,50 @@ impl Inner {
     /// The local engine to evict for a run of `key`: idle, not already exiting,
     /// past its first run, of another module, idle the longest.
     fn eviction_victim(&self, key: &EngineKey) -> Option<String> {
+        // Engines per module, so a module's only warm engine goes last: taking
+        // a duplicate leaves every module warm.
+        let mut per_key: HashMap<&EngineKey, usize> = HashMap::new();
+        for e in self.engines.values() {
+            if e.location == Location::Local && !e.exit_requested {
+                *per_key.entry(&e.key).or_default() += 1;
+            }
+        }
         self.engines
             .values()
             .filter(|e| {
                 e.location == Location::Local
                     && e.key != *key
-                    && e.current_run.is_none()
+                    && !e.is_busy()
                     && !e.exit_requested
                     && e.runs_done > 0
             })
-            .min_by_key(|e| e.idle_since)
+            .min_by_key(|e| (per_key.get(&e.key).copied().unwrap_or(0) <= 1, e.idle_since))
             .map(|e| e.id.clone())
+    }
+
+    /// Local engines of `key` that are not on their way out, plus those being
+    /// started, and how many of them are busy with a run that holds a
+    /// processor or one that holds none.
+    fn key_engines(&self, key: &EngineKey) -> KeyEngines {
+        let mut k = KeyEngines {
+            have: self.starting.get(key).copied().unwrap_or(0),
+            ..KeyEngines::default()
+        };
+        for e in self.engines.values() {
+            if e.location != Location::Local || e.key != *key || (e.exit_requested && !e.is_busy())
+            {
+                continue;
+            }
+            k.have += 1;
+            if e.current_run.is_some() {
+                if e.holds_processor {
+                    k.busy_held += 1;
+                } else {
+                    k.busy_free += 1;
+                }
+            }
+        }
+        k
     }
     fn push(&mut self, item: QueuedRun) {
         if self.positions.contains_key(&item.run_id) {
@@ -897,7 +1006,7 @@ impl Inner {
     fn idle_engine_keys(&self) -> std::collections::HashSet<&EngineKey> {
         self.engines
             .values()
-            .filter(|e| e.current_run.is_none() && !e.exit_requested)
+            .filter(|e| !e.is_busy() && !e.exit_requested)
             .map(|e| &e.key)
             .collect()
     }
@@ -917,9 +1026,9 @@ impl Inner {
         if !idle_keys.contains(key) {
             return false;
         }
-        self.engines.values().any(|e| {
-            e.id != engine_id && e.key == *key && e.current_run.is_none() && !e.exit_requested
-        })
+        self.engines
+            .values()
+            .any(|e| e.id != engine_id && e.key == *key && !e.is_busy() && !e.exit_requested)
     }
 
     /// Flow ids that at least one worker is eligible for, so the per-run test for
@@ -932,26 +1041,23 @@ impl Inner {
             .collect()
     }
 
-    /// Engines counted against the pool: every one but those told to exit
-    /// while idle (they are on their way out).
-    fn occupying(&self) -> usize {
+    /// Engines counted against the warm-engine budget: every local one but
+    /// those told to exit while idle (they are on their way out), plus those
+    /// being started.
+    fn warm_in_use(&self) -> usize {
         self.occupying_at(Location::Local) + self.starting.values().sum::<usize>()
     }
 
-    /// Local engines of `key` that can take a run now or soon: idle, or still
-    /// being created.
-    fn usable_local(&self, key: &EngineKey) -> usize {
-        let idle = self
-            .engines
+    /// Local engines running something that holds a processor: a run that
+    /// holds one, or a job. Starting engines hold none.
+    fn processors_busy(&self) -> usize {
+        self.engines
             .values()
             .filter(|e| {
                 e.location == Location::Local
-                    && e.key == *key
-                    && !e.exit_requested
-                    && e.current_run.is_none()
+                    && ((e.current_run.is_some() && e.holds_processor) || e.on_job)
             })
-            .count();
-        idle + self.starting.get(key).copied().unwrap_or(0)
+            .count()
     }
 
     /// Queue a local engine for creation once `inner` is released.
@@ -978,7 +1084,7 @@ impl Inner {
     fn occupying_at(&self, location: Location) -> usize {
         self.engines
             .values()
-            .filter(|e| e.location == location && (!e.exit_requested || e.current_run.is_some()))
+            .filter(|e| e.location == location && (!e.exit_requested || e.is_busy()))
             .count()
     }
 
@@ -1001,9 +1107,12 @@ pub struct Supervisor {
     python: String,
     home: std::path::PathBuf,
     token: Option<String>,
+    /// Processors: runs that hold a processor and may execute at once.
     max_engines: AtomicUsize,
     /// The most `max_engines` may be: the machine's CPU count.
     pub cpu_cap: usize,
+    /// Engine processes that may exist, idle or busy.
+    warm_engines: AtomicUsize,
     engine_max_runs: u32,
     pub cancel_grace: Duration,
     pub heartbeat: Duration,
@@ -1095,9 +1204,17 @@ impl Supervisor {
                 config.max_engines
             );
         }
-        if let Some(warning) =
-            sizing_warning(config.module_count, config.max_engines.clamp(1, cpu_cap))
-        {
+        let processors = config.max_engines.clamp(1, cpu_cap);
+        let warm = resolve_warm_engines(
+            config.warm_engines,
+            config.module_count,
+            processors,
+            cpu_cap,
+        );
+        if let Some(warning) = warm_memory_warning(config.warm_engines, cpu_cap) {
+            eprintln!("{warning}");
+        }
+        if let Some(warning) = sizing_warning(config.module_count, warm) {
             eprintln!("{warning}");
         }
         Supervisor {
@@ -1107,8 +1224,9 @@ impl Supervisor {
             python: config.python.clone(),
             home: config.home.clone(),
             token: config.token.clone(),
-            max_engines: AtomicUsize::new(config.max_engines.clamp(1, cpu_cap)),
+            max_engines: AtomicUsize::new(processors),
             cpu_cap,
+            warm_engines: AtomicUsize::new(warm),
             engine_max_runs: config.engine_max_runs.max(1),
             cancel_grace: Duration::from_secs(config.cancel_grace_secs.max(1)),
             heartbeat: Duration::from_secs(config.heartbeat_secs.max(1)),
@@ -1170,9 +1288,27 @@ impl Supervisor {
         mtime
     }
 
-    /// The pool size in force: how many engines may run at once.
+    /// Processors in force: how many runs that hold a processor may execute at once.
     pub fn max_engines(&self) -> usize {
         self.max_engines.load(Ordering::Relaxed)
+    }
+
+    /// Warm engines in force: how many engine processes may exist.
+    pub fn warm_engines(&self) -> usize {
+        self.warm_engines.load(Ordering::Relaxed)
+    }
+
+    /// Local runs and jobs holding a processor now.
+    pub fn processors_busy(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .processors_busy()
+    }
+
+    /// The warm-engine count above which the server warns: twice the CPUs.
+    pub fn warm_cap_hint(&self) -> usize {
+        2 * self.cpu_cap
     }
 
     /// Resize the pool while the server runs. Growing lets `ensure_capacity`
@@ -1183,6 +1319,20 @@ impl Supervisor {
     pub fn set_max_engines(&self, n: usize) {
         let n = n.clamp(1, self.cpu_cap);
         self.max_engines.store(n, Ordering::Relaxed);
+        // Processors never exceed warm engines. Lowering processors stops no
+        // engine: busy ones finish, and the processor gate holds new runs back.
+        if self.warm_engines() < n {
+            self.warm_engines.store(n, Ordering::Relaxed);
+        }
+        self.notify.notify_waiters();
+    }
+
+    /// Change the warm-engine budget (at least the processors), at once.
+    /// Growing undoes drains; shrinking asks idle engines to exit first, then
+    /// busy ones after their run, youngest run first.
+    pub fn set_warm_engines(&self, n: usize) {
+        let n = n.max(self.max_engines()).max(1);
+        self.warm_engines.store(n, Ordering::Relaxed);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut live = inner
             .engines
@@ -1465,7 +1615,7 @@ impl Supervisor {
         let mut engines: Vec<EngineView> = inner
             .engines
             .values()
-            .filter(|e| e.location == location && (!e.exit_requested || e.current_run.is_some()))
+            .filter(|e| e.location == location && (!e.exit_requested || e.is_busy()))
             .map(|e| EngineView {
                 host: host.clone(),
                 slot: e.slot,
@@ -1504,7 +1654,14 @@ impl Supervisor {
     }
 
     /// Convenience for callers that only know the run and key.
-    pub fn enqueue_simple(&self, run_id: i64, flow_id: i64, remote_ok: bool, key: EngineKey) {
+    pub fn enqueue_simple(
+        &self,
+        run_id: i64,
+        flow_id: i64,
+        remote_ok: bool,
+        key: EngineKey,
+        holds_processor: bool,
+    ) {
         self.enqueue(QueuedRun {
             run_id,
             key,
@@ -1516,6 +1673,7 @@ impl Supervisor {
             remote_ok,
             prefer_worker: None,
             prefer_until: 0,
+            holds_processor,
         });
     }
 
@@ -1672,11 +1830,13 @@ impl Supervisor {
         let resources = self.resources.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         let now = cereyan_core::now_micros();
-        let engines_full = inner.occupying() >= self.max_engines()
+        let processors_full = inner.processors_busy() >= self.max_engines();
+        // No warm-engine room and no idle engine that could be asked to make it.
+        let warm_full = inner.warm_in_use() >= self.warm_engines()
             && inner
                 .engines
                 .values()
-                .all(|e| e.current_run.is_some() || e.exit_requested);
+                .all(|e| e.is_busy() || e.exit_requested);
         // Collect modifications first to avoid borrow conflict (iterating inner.queue
         // while mutating inner.waiting_marked).
         let idle_keys = inner.idle_engine_keys();
@@ -1687,8 +1847,9 @@ impl Supervisor {
             }
             let reason = match resources.can_acquire(&q.needs) {
                 Some(name) => Some(name),
-                None if engines_full && !idle_keys.contains(&q.key) => {
-                    Some("no engine slot".to_string())
+                None if q.holds_processor && processors_full => Some(NO_FREE_PROCESSOR.to_string()),
+                None if warm_full && !idle_keys.contains(&q.key) => {
+                    Some(NO_WARM_ENGINE.to_string())
                 }
                 None => None,
             };
@@ -1729,8 +1890,9 @@ impl Supervisor {
             .contains_key(&run_id)
     }
 
-    /// Track an engine that a previous server started.
-    pub fn adopt(&self, run: &Run, key: EngineKey) {
+    /// Track an engine that a previous server started. `holds_processor`
+    /// comes from the run's flow, so a run that holds none keeps not counting.
+    pub fn adopt(&self, run: &Run, key: EngineKey, holds_processor: bool) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let id = run
             .engine_id
@@ -1747,6 +1909,7 @@ impl Supervisor {
         engine.current_run = Some(run.id);
         engine.run_since = Some(Instant::now());
         engine.polled = true;
+        engine.holds_processor = holds_processor;
         engine.location = Location::of_engine(&id);
         engine.slot = run
             .processor
@@ -1788,10 +1951,13 @@ impl Supervisor {
             // more runs while we were spawning. Only spawn more if there is
             // still unmet demand and we haven't hit the engine cap.
             for d in demand.iter() {
-                let (key, pending) = (&d.key, d.pending);
-                let still_needed = pending.saturating_sub(inner.usable_local(key));
+                let key = &d.key;
+                let k = inner.key_engines(key);
+                let still_needed = d
+                    .wanted_engines(self.max_engines(), k)
+                    .saturating_sub(k.have);
                 if still_needed > 0
-                    && inner.occupying() < self.max_engines()
+                    && inner.warm_in_use() < self.warm_engines()
                     && !self.spawn_backoff.blocked()
                 {
                     // Queue one more engine for this key; it is created after
@@ -1850,6 +2016,9 @@ impl Supervisor {
                 }
             };
             demand[i].pending += 1;
+            if !q.holds_processor {
+                demand[i].pending_free += 1;
+            }
             if q.remote_ok {
                 demand[i].remote_flows.push(q.flow_id);
             }
@@ -1881,34 +2050,69 @@ impl Supervisor {
         // While starting engines keeps failing, start none and evict none: an
         // eviction would free a processor nothing can fill.
         let backed_off = self.spawn_backoff.blocked();
-        let mut evicted = false;
-        for d in demand.iter() {
-            let key = &d.key;
-            let usable = inner.usable_local(key);
-            let mut to_spawn = d.pending.saturating_sub(usable);
-            // The server's own processors first: they are warm and nearest.
-            while to_spawn > 0 && !backed_off {
-                if inner.occupying() >= self.max_engines() {
+        let processors = self.max_engines();
+        let warm = self.warm_engines();
+        // Engines still wanted per module, in line order.
+        let mut need: Vec<usize> = demand
+            .iter()
+            .map(|d| {
+                let k = inner.key_engines(&d.key);
+                d.wanted_engines(processors, k).saturating_sub(k.have)
+            })
+            .collect();
+        if !backed_off {
+            // First a warm engine for every module that has none, in line
+            // order. When warm engines are all in use, the first such module
+            // may have one idle engine asked to exit (at most one per pass),
+            // and takes the slot it frees.
+            let mut evicted = false;
+            for (d, n) in demand.iter().zip(need.iter_mut()) {
+                if *n == 0 || inner.key_engines(&d.key).have > 0 {
+                    continue;
+                }
+                if inner.warm_in_use() >= warm {
                     if evicted {
-                        break;
+                        continue;
                     }
                     evicted = true;
-                    let Some(victim) = inner.eviction_victim(key) else {
-                        break;
+                    let Some(victim) = inner.eviction_victim(&d.key) else {
+                        continue;
                     };
                     if let Some(v) = inner.engines.get_mut(&victim) {
                         v.request_exit(ExitReason::Evicted);
                     }
-                    // The victim no longer occupies a processor: start this
-                    // module's engine in its place.
-                    continue;
                 }
-                inner.request_spawn(key, &mut spawn_requests);
-                to_spawn -= 1;
+                inner.request_spawn(&d.key, &mut spawn_requests);
+                *n -= 1;
             }
-            // What the server cannot take now spills over to workers.
-            if to_spawn > 0 && !d.remote_flows.is_empty() {
-                spill_requests.push((key.clone(), to_spawn, d.remote_flows.clone()));
+            // Then more engines for modules with several runs that can
+            // execute at once, while warm engines have room. Never by eviction:
+            // that would trade another module's only engine for a second one.
+            for (d, n) in demand.iter().zip(need.iter_mut()) {
+                while *n > 0 && inner.warm_in_use() < warm {
+                    inner.request_spawn(&d.key, &mut spawn_requests);
+                    *n -= 1;
+                }
+            }
+        }
+        // What the server's processors cannot take now spills over to workers:
+        // in line order, each module's runs that hold a processor take the
+        // local processors still free, and the rest are offered to workers.
+        // Warm engines do not decide this: an idle local engine waiting for a
+        // processor is no reason to keep a run from an idle worker. While
+        // local starts are failing, every such run is offered.
+        let mut free_left = if backed_off {
+            0
+        } else {
+            processors.saturating_sub(inner.processors_busy())
+        };
+        for d in demand.iter() {
+            let held = d.pending - d.pending_free;
+            let local = held.min(free_left);
+            free_left -= local;
+            let spill = held - local;
+            if spill > 0 && !d.remote_flows.is_empty() {
+                spill_requests.push((d.key.clone(), spill, d.remote_flows.clone()));
             }
         }
         (spawn_requests, spill_requests)
@@ -2256,15 +2460,17 @@ impl Supervisor {
             return self.take_remote_work(inner, engine_id, pid, key, worker_id);
         }
         let max_runs = self.engine_max_runs;
-        let max_engines = self.max_engines();
-        let over_capacity = inner.occupying() > max_engines;
+        let warm_engines = self.warm_engines();
+        let over_capacity = inner.warm_in_use() > warm_engines;
         let engine = inner.engines.get_mut(engine_id).expect("just inserted");
         engine.last_seen = Instant::now();
         engine.pid = Some(pid);
         engine.polled = true;
-        if engine.current_run.take().is_some() {
+        // Asking again means a run or job it had is over.
+        if engine.current_run.take().is_some() || std::mem::take(&mut engine.on_job) {
             engine.idle_since = Instant::now();
         }
+        engine.holds_processor = true;
         engine.run_since = None;
         engine.drained_at = None;
         let stale = match (engine.module_mtime, mtime) {
@@ -2290,21 +2496,35 @@ impl Supervisor {
             return self.exit_engine(inner, engine_id, reason);
         }
         let _ = server_url;
-        if let Some(pos) = inner.jobs.iter().position(|j| &j.key == key) {
-            let job = inner.jobs.remove(pos).expect("position exists");
-            return WorkDecision::Job(job.payload);
+        // Processors free for runs that hold one. This engine is idle now, so
+        // it is not among the busy ones.
+        let mut free = self.max_engines().saturating_sub(inner.processors_busy());
+        // A job holds a processor: it waits for one like a run does.
+        if free > 0 {
+            if let Some(pos) = inner.jobs.iter().position(|j| &j.key == key) {
+                let job = inner.jobs.remove(pos).expect("position exists");
+                if let Some(engine) = inner.engines.get_mut(engine_id) {
+                    engine.on_job = true;
+                }
+                return WorkDecision::Job(job.payload);
+            }
         }
         // The first run in line that can start goes to a free engine, whatever
         // its module. When it is another module's and nothing can serve it (no
-        // idle engine of that module, no room to start one), this engine
-        // exits to make that room rather than take a later run of its own,
-        // unless it is fresh: then it takes the first run of its own module
-        // and yields only when it has none.
+        // idle engine of that module, no warm-engine room to start one), this
+        // engine exits to make that room rather than take a later run of its
+        // own, unless it is fresh: then it takes the first run of its own
+        // module and yields only when it has none.
+        //
+        // Processors are given out in the same order: an earlier run that an
+        // idle engine of another module will take claims a free processor, and
+        // this engine takes its own run only if one is left (or its run holds
+        // none). Otherwise it waits, warm, for the next one.
         let now = cereyan_core::now_micros();
         let mut resources = self.resources.lock().unwrap_or_else(|e| e.into_inner());
         let mut blocked_ahead: Vec<i64> = Vec::new();
         let mut take: Option<QKey> = None;
-        let mut room = inner.occupying() < max_engines;
+        let mut room = inner.warm_in_use() < warm_engines;
         let mut served_keys: std::collections::HashSet<&EngineKey> =
             std::collections::HashSet::new();
         let idle_keys = inner.idle_engine_keys();
@@ -2322,7 +2542,9 @@ impl Supervisor {
                 continue;
             }
             if &q.key == key {
-                take = Some(*k);
+                if !q.holds_processor || free > 0 {
+                    take = Some(*k);
+                }
                 break;
             }
             if must_yield || served_keys.contains(&q.key) {
@@ -2331,6 +2553,9 @@ impl Supervisor {
             let idle_other = inner.has_idle_other(&idle_keys, &q.key, engine_id);
             if idle_other {
                 served_keys.insert(&q.key);
+                if q.holds_processor {
+                    free = free.saturating_sub(1);
+                }
                 continue;
             }
             if room {
@@ -2339,7 +2564,14 @@ impl Supervisor {
                 served_keys.insert(&q.key);
                 continue;
             }
-            // Pool full and nothing can take that run: give up this slot.
+            if inner.key_engines(&q.key).have > 0 {
+                // Its module has an engine, busy for now: that engine takes it
+                // in turn. Stopping this one would only start a second copy.
+                served_keys.insert(&q.key);
+                continue;
+            }
+            // Warm engines all in use and that run's module has none: give up
+            // this slot.
             must_yield = true;
             if !fresh {
                 break;
@@ -2363,6 +2595,7 @@ impl Supervisor {
         if let Some(engine) = inner.engines.get_mut(engine_id) {
             engine.current_run = Some(item.run_id);
             engine.run_since = Some(Instant::now());
+            engine.holds_processor = item.holds_processor;
         }
         let run_id = item.run_id;
         inner.handoff.insert(run_id, item);
@@ -2388,6 +2621,7 @@ impl Supervisor {
                 e.current_run = None;
                 e.run_since = None;
                 e.idle_since = Instant::now();
+                e.holds_processor = true;
             }
         }
         inner.push(item);
@@ -2408,6 +2642,7 @@ impl Supervisor {
                 e.current_run = None;
                 e.runs_done += 1;
                 e.idle_since = Instant::now();
+                e.holds_processor = true;
                 if e.key.isolated {
                     e.request_exit(ExitReason::MaxRuns);
                 }
@@ -2460,7 +2695,7 @@ impl Supervisor {
         let mut engines: Vec<EngineView> = inner
             .engines
             .values()
-            .filter(|e| !e.exit_requested || e.current_run.is_some())
+            .filter(|e| !e.exit_requested || e.is_busy())
             .map(|e| EngineView {
                 host: inner.host_name(e.location),
                 slot: e.slot,
@@ -2472,7 +2707,8 @@ impl Supervisor {
             })
             .collect();
         engines.sort_by(|a, b| a.id.cmp(&b.id));
-        let room = inner.occupying() < self.max_engines();
+        let room = inner.warm_in_use() < self.warm_engines();
+        let processors_full = inner.processors_busy() >= self.max_engines();
         // Built once: the per-run tests below are lookups, not scans.
         let idle_keys = inner.idle_engine_keys();
         let eligible_flows = inner.worker_eligible_flows();
@@ -2501,7 +2737,9 @@ impl Supervisor {
                 {
                     Some("no processor with matching code".to_string())
                 }
-                None if !engine_free => Some("no processor".to_string()),
+                // The same order as the waiting marks: a busy processor first.
+                None if q.holds_processor && processors_full => Some(NO_FREE_PROCESSOR.to_string()),
+                None if !engine_free => Some(NO_WARM_ENGINE.to_string()),
                 None => None,
             };
             line.push(LineEntry {
@@ -2544,7 +2782,7 @@ impl Supervisor {
     /// to a counter increment instead of a JSON object per engine.
     ///
     /// The predicate is `current_run.is_some()`, which is what the sampler
-    /// derived from `engines_snapshot`. It is deliberately not `occupying()`,
+    /// derived from `engines_snapshot`. It is deliberately not `warm_in_use()`,
     /// which counts idle engines against the pool and answers a different
     /// question.
     pub fn engines_busy_count(&self) -> usize {
@@ -2553,7 +2791,7 @@ impl Supervisor {
             .unwrap_or_else(|e| e.into_inner())
             .engines
             .values()
-            .filter(|e| e.current_run.is_some())
+            .filter(|e| e.is_busy())
             .count()
     }
 
@@ -2579,7 +2817,7 @@ impl Supervisor {
                 adopted: e.adopted,
                 exit_requested: e.exit_requested,
                 uptime_secs: e.spawned_at.elapsed().as_secs(),
-                status: if e.exit_requested && e.current_run.is_none() {
+                status: if e.exit_requested && !e.is_busy() {
                     "exiting"
                 } else {
                     e.status()
@@ -2592,6 +2830,7 @@ impl Supervisor {
                     .is_none()
                     .then(|| e.idle_since.elapsed().as_secs()),
                 exit_reason: e.exit_requested.then_some(e.exit_reason).flatten(),
+                holds_processor: e.holds_processor,
             })
             .collect();
         out.sort_by(|a, b| (&a.host, a.slot, &a.id).cmp(&(&b.host, b.slot, &b.id)));
@@ -2643,7 +2882,7 @@ impl Supervisor {
         inner
             .engines
             .values()
-            .filter(|e| e.current_run.is_none())
+            .filter(|e| !e.is_busy())
             .filter_map(|e| e.pid)
             .collect()
     }
@@ -2764,6 +3003,14 @@ impl Supervisor {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// A copy of the queued run `run_id`, for tests.
+    #[cfg(test)]
+    pub(crate) fn queued_item(&self, run_id: i64) -> Option<QueuedRun> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let k = inner.positions.get(&run_id)?;
+        inner.queue.get(k).cloned()
+    }
+
     /// Retired engine processes not reaped yet.
     pub fn retiring_count(&self) -> usize {
         self.inner
@@ -2850,7 +3097,7 @@ fn supervise_once(state: &Arc<AppState>) {
         if let Some(active) = state.index.get(run_id) {
             if active.state.state_type == StateType::Scheduled && active.state.name != "Late" {
                 let mut s = State::named(cereyan_core::StateName::AwaitingResource);
-                s.message = Some(if reason == "no engine slot" {
+                s.message = Some(if is_slot_reason(&reason) {
                     reason.clone()
                 } else {
                     format!("waiting for {reason}")
@@ -2860,7 +3107,7 @@ fn supervise_once(state: &Arc<AppState>) {
                 if let Ok(crate::state::TransitionResult::Accepted(_)) =
                     state.transition_run(run_id, s, false)
                 {
-                    if reason != "no engine slot" {
+                    if !is_slot_reason(&reason) {
                         let _ = state.record_engine_event(
                             EventName::ResourceExhausted,
                             Some(run_id),
@@ -2969,6 +3216,7 @@ mod tests {
             remote_ok: true,
             prefer_worker: None,
             prefer_until: 0,
+            holds_processor: true,
         }
     }
 
@@ -3046,7 +3294,10 @@ mod tests {
         s.enqueue(queued(2, "etl", 0, 20));
         assert_eq!(take(&s, "a", "etl"), Some(1));
         assert_eq!(take(&s, "b", "etl"), Some(2));
+        // Draining is about warm engines now; processors go first so the
+        // budget can go below 2.
         s.set_max_engines(1);
+        s.set_warm_engines(1);
         let draining = |s: &Supervisor| {
             s.inner
                 .lock()
@@ -3059,10 +3310,10 @@ mod tests {
         };
         assert_eq!(draining(&s), vec!["b".to_string()]);
         // Undo: the drain is cancelled, no new engine is needed.
-        s.set_max_engines(2);
+        s.set_warm_engines(2);
         assert!(draining(&s).is_empty());
         // Drain again, then let the run end: the engine exits instead of taking work.
-        s.set_max_engines(1);
+        s.set_warm_engines(1);
         s.enqueue(queued(3, "etl", 0, 30));
         s.run_finished(2);
         assert_eq!(take(&s, "b", "etl"), Some(-1));
@@ -3227,7 +3478,7 @@ mod tests {
         let mut inner = s.inner.lock().unwrap();
         let mut requests = Vec::new();
         let etl = key("etl");
-        while inner.occupying() < s.max_engines() {
+        while inner.warm_in_use() < s.warm_engines() {
             inner.request_spawn(&etl, &mut requests);
         }
         assert_eq!(
@@ -3235,12 +3486,12 @@ mod tests {
             2,
             "the cap stops the pass at two queued engines"
         );
-        assert_eq!(inner.usable_local(&etl), 2);
-        assert_eq!(inner.usable_local(&key("ml")), 0);
+        assert_eq!(inner.key_engines(&etl).have, 2);
+        assert_eq!(inner.key_engines(&key("ml")).have, 0);
         let keys: Vec<EngineKey> = requests.iter().map(|(_, k)| k.clone()).collect();
         inner.finish_starting(&keys);
         assert_eq!(
-            inner.occupying(),
+            inner.warm_in_use(),
             0,
             "a failed or registered start frees its reservation"
         );
@@ -3643,6 +3894,27 @@ mod idle_key_tests {
         Supervisor::new(&config)
     }
 
+    /// An adopted run of a flow that holds no processor keeps not counting,
+    /// and an engine's run ending makes it count again for its next run.
+    #[test]
+    fn adoption_keeps_whether_a_run_holds_a_processor() {
+        let s = sup_with_cap(1);
+        s.adopt(&busy_run(98), k("stream"), false);
+        s.adopt(&busy_run(99), k("etl"), true);
+        assert_eq!(
+            s.inner.lock().unwrap().processors_busy(),
+            1,
+            "only etl's run"
+        );
+        s.run_finished(98);
+        let inner = s.inner.lock().unwrap();
+        assert!(
+            inner.engines.values().all(|e| e.holds_processor),
+            "reset at run end"
+        );
+        assert_eq!(inner.processors_busy(), 1);
+    }
+
     /// A run in `Running`, for adopting a busy engine.
     fn busy_run(id: i64) -> Run {
         Run {
@@ -3694,6 +3966,7 @@ mod idle_key_tests {
             remote_ok: true,
             prefer_worker: None,
             prefer_until: 0,
+            holds_processor: true,
         }
     }
 
@@ -3704,7 +3977,7 @@ mod idle_key_tests {
     #[test]
     fn a_full_pool_with_only_a_busy_engine_marks_every_run() {
         let s = sup_with_cap(1);
-        s.adopt(&busy_run(99), k("other"));
+        s.adopt(&busy_run(99), k("other"), true);
         assert_eq!(s.max_engines(), 1, "cap should be one engine");
         for i in 1..=3 {
             s.enqueue(run_in(i, "etl"));
@@ -3714,7 +3987,7 @@ mod idle_key_tests {
         ids.sort();
         assert_eq!(ids, vec![1, 2, 3], "not every run was marked");
         assert!(
-            marks.iter().all(|(_, r)| r == "no engine slot"),
+            marks.iter().all(|(_, r)| r == NO_FREE_PROCESSOR),
             "wrong reasons: {marks:?}"
         );
     }
@@ -3725,7 +3998,7 @@ mod idle_key_tests {
     fn a_matching_idle_engine_clears_the_slot_shortage() {
         let s = sup_with_cap(2);
         // An engine that exists but is idle: adopted then released.
-        s.adopt(&busy_run(99), k("etl"));
+        s.adopt(&busy_run(99), k("etl"), true);
         {
             let mut inner = s.inner.lock().unwrap();
             for e in inner.engines.values_mut() {
@@ -3749,7 +4022,7 @@ mod idle_key_tests {
     #[test]
     fn the_queue_page_reports_an_idle_engine_for_a_matching_key() {
         let s = sup_with_cap(1);
-        s.adopt(&busy_run(99), k("etl"));
+        s.adopt(&busy_run(99), k("etl"), true);
         {
             // One engine, idle: the pool is full, so `room` is false and the
             // answer turns on whether the run's key matches.
@@ -3774,7 +4047,7 @@ mod idle_key_tests {
         );
         assert_eq!(
             entry(2),
-            Some((false, Some("no processor".to_string()))),
+            Some((false, Some(NO_WARM_ENGINE.to_string()))),
             "a run with no engine for its key was reported as startable"
         );
     }
@@ -3783,7 +4056,7 @@ mod idle_key_tests {
     #[test]
     fn the_queue_page_reports_a_shortage_for_every_key() {
         let s = sup_with_cap(1);
-        s.adopt(&busy_run(99), k("etl")); // stays busy
+        s.adopt(&busy_run(99), k("etl"), true); // stays busy
         s.enqueue(run_in(1, "etl"));
         s.enqueue(run_in(2, "ml"));
 
@@ -3791,7 +4064,11 @@ mod idle_key_tests {
         assert_eq!(line.len(), 2);
         for l in &line {
             assert!(!l.can_start, "run {} should not start", l.run_id);
-            assert_eq!(l.reason.as_deref(), Some("no processor"));
+            assert_eq!(
+                l.reason.as_deref(),
+                Some(NO_FREE_PROCESSOR),
+                "the processor is busy"
+            );
         }
     }
 
@@ -3933,7 +4210,7 @@ mod busy_count_tests {
         assert_eq!(s.engines_busy_count(), 0, "nothing is running");
         let inner = s.inner.lock().unwrap();
         assert_eq!(
-            inner.occupying(),
+            inner.warm_in_use(),
             2,
             "both idle engines still occupy the pool, which is a different number"
         );
@@ -4242,6 +4519,7 @@ mod lifecycle_tests {
             remote_ok: false,
             prefer_worker: None,
             prefer_until: 0,
+            holds_processor: true,
         }
     }
 
@@ -4577,6 +4855,7 @@ mod lifecycle_tests {
         insert(&s, engine("a", "etl", None));
         insert(&s, engine("b", "etl", None));
         s.set_max_engines(1);
+        s.set_warm_engines(1);
         let reasons: Vec<_> = ["a", "b"]
             .iter()
             .filter_map(|id| exit_reason(decide(&s, id, "etl")))
@@ -4612,7 +4891,7 @@ mod lifecycle_tests {
     #[test]
     fn more_modules_than_engines_is_warned_about() {
         let w = sizing_warning(9, 4).expect("warned");
-        assert!(w.contains("9 flow modules share 4 engine(s)"), "{w}");
+        assert!(w.contains("9 flow modules share 4 warm engine(s)"), "{w}");
         assert_eq!(sizing_warning(4, 4), None, "one engine each is enough");
         assert_eq!(sizing_warning(2, 4), None);
         assert_eq!(sizing_warning(0, 1), None, "unknown count");
@@ -4928,5 +5207,501 @@ mod observability_tests {
         let mut r = s.inner.lock().unwrap().retiring.pop().unwrap();
         let _ = r.child.kill();
         let _ = r.child.wait();
+    }
+}
+
+/// Processors and warm engines: two budgets, `holds_processor`, engines on jobs.
+#[cfg(test)]
+mod warm_engine_tests {
+    use super::*;
+
+    fn sup_with(extra: serde_json::Value) -> Supervisor {
+        let mut config = json!({"home": std::env::temp_dir(), "max_engines": 1});
+        if let (Some(c), Some(e)) = (config.as_object_mut(), extra.as_object()) {
+            c.extend(e.clone());
+        }
+        let config: ServeConfig = serde_json::from_value(config).unwrap();
+        Supervisor::new(&config)
+    }
+
+    fn key(module: &str) -> EngineKey {
+        EngineKey {
+            source_dir: "/nonexistent".into(),
+            module: module.into(),
+            isolated: false,
+            nice: 0,
+        }
+    }
+
+    fn queued(run_id: i64, module: &str, order: i64) -> QueuedRun {
+        QueuedRun {
+            run_id,
+            key: key(module),
+            priority: 0,
+            order,
+            needs: Vec::new(),
+            not_before: None,
+            flow_id: 1,
+            remote_ok: false,
+            prefer_worker: None,
+            prefer_until: 0,
+            holds_processor: true,
+        }
+    }
+
+    /// An idle engine of `module` that has served a run.
+    fn served(id: &str, module: &str, idle_secs: u64) -> Engine {
+        let mut e = Engine::new(id.into(), key(module), None, None, false);
+        e.polled = true;
+        e.runs_done = 1;
+        e.idle_since = Instant::now() - Duration::from_secs(idle_secs);
+        e
+    }
+
+    fn insert(s: &Supervisor, e: Engine) {
+        s.inner.lock().unwrap().engines.insert(e.id.clone(), e);
+    }
+
+    fn decide(s: &Supervisor, id: &str, module: &str) -> WorkDecision {
+        s.take_work(id, 1, &key(module), "")
+    }
+
+    fn run_of(d: WorkDecision) -> Option<i64> {
+        match d {
+            WorkDecision::Run(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Two processors, four warm engines with work each: two run, two wait
+    /// warm (no exit), and a finished run lets a waiting engine in.
+    #[test]
+    fn engines_wait_warm_for_a_processor() {
+        if cpu_count() < 2 {
+            return;
+        }
+        let s = sup_with(json!({"max_engines": 2, "warm_engines": 4}));
+        for (i, m) in ["a", "b", "c", "d"].iter().enumerate() {
+            insert(&s, served(m, m, 0));
+            s.enqueue(queued(i as i64 + 1, m, i as i64));
+        }
+        let ran: Vec<_> = ["a", "b"]
+            .iter()
+            .filter_map(|m| run_of(decide(&s, m, m)))
+            .collect();
+        assert_eq!(ran, vec![1, 2]);
+        for m in ["c", "d"] {
+            assert!(
+                matches!(decide(&s, m, m), WorkDecision::Wait),
+                "{m} waits, warm"
+            );
+        }
+        assert_eq!(s.inner.lock().unwrap().engines.len(), 4, "nobody exits");
+        assert_eq!(s.counters.exited(ExitReason::Yielded), 0);
+        s.run_finished(1);
+        assert_eq!(
+            run_of(decide(&s, "c", "c")),
+            Some(3),
+            "the freed processor is taken"
+        );
+        assert_eq!(
+            s.counters.spawned.load(Ordering::Relaxed),
+            0,
+            "no engine was started"
+        );
+    }
+
+    /// One processor free, idle engines for A and B, A earlier in line: B
+    /// asking first does not take it.
+    #[test]
+    fn a_free_processor_goes_to_the_earlier_run() {
+        let s = sup_with(json!({"max_engines": 1, "warm_engines": 2}));
+        insert(&s, served("a", "a", 0));
+        insert(&s, served("b", "b", 0));
+        s.enqueue(queued(1, "a", 1));
+        s.enqueue(queued(2, "b", 2));
+        assert!(
+            matches!(decide(&s, "b", "b"), WorkDecision::Wait),
+            "B leaves it to A"
+        );
+        assert_eq!(run_of(decide(&s, "a", "a")), Some(1));
+        assert!(
+            matches!(decide(&s, "b", "b"), WorkDecision::Wait),
+            "and now none is free"
+        );
+    }
+
+    /// With every processor busy, a run that holds none still starts.
+    #[test]
+    fn a_run_that_holds_no_processor_starts_when_processors_are_full() {
+        let s = sup_with(json!({"max_engines": 1, "warm_engines": 3}));
+        insert(&s, served("busy", "etl", 0));
+        insert(&s, served("w", "stream", 0));
+        s.enqueue(queued(1, "etl", 1));
+        assert_eq!(run_of(decide(&s, "busy", "etl")), Some(1));
+        let mut watch = queued(2, "stream", 2);
+        watch.holds_processor = false;
+        s.enqueue(watch);
+        assert_eq!(
+            run_of(decide(&s, "w", "stream")),
+            Some(2),
+            "starts beside the busy one"
+        );
+        let inner = s.inner.lock().unwrap();
+        assert!(!inner.engines["w"].holds_processor);
+        assert_eq!(inner.processors_busy(), 1, "only the etl run holds one");
+    }
+
+    /// A job waits for a processor like a run.
+    #[test]
+    fn a_job_waits_for_a_processor() {
+        let s = sup_with(json!({"max_engines": 1, "warm_engines": 2}));
+        insert(&s, served("busy", "etl", 0));
+        insert(&s, served("hooks", "a", 0));
+        s.enqueue(queued(1, "etl", 1));
+        assert_eq!(run_of(decide(&s, "busy", "etl")), Some(1));
+        s.inner.lock().unwrap().jobs.push_back(QueuedJob {
+            key: key("a"),
+            payload: json!({"kind": "hooks"}),
+        });
+        assert!(matches!(decide(&s, "hooks", "a"), WorkDecision::Wait));
+        s.run_finished(1);
+        assert!(matches!(decide(&s, "hooks", "a"), WorkDecision::Job(_)));
+    }
+
+    /// The engines `ensure_capacity` would start now, by module.
+    fn plan(s: &Supervisor) -> Vec<String> {
+        let (mut demand, _) = s.collect_demand();
+        let mut inner = s.inner.lock().unwrap();
+        let (spawns, _) = s.plan_capacity(&mut inner, &mut demand);
+        let keys: Vec<EngineKey> = spawns.iter().map(|(_, k)| k.clone()).collect();
+        inner.finish_starting(&keys);
+        keys.into_iter().map(|k| k.module).collect()
+    }
+
+    #[test]
+    fn a_deep_backlog_of_one_module_gets_no_more_engines_than_can_run() {
+        if cpu_count() < 2 {
+            return;
+        }
+        let s = sup_with(json!({"max_engines": 2, "warm_engines": 8}));
+        s.enqueue_many((1..=100).map(|i| queued(i, "etl", i)).collect());
+        assert_eq!(plan(&s), vec!["etl", "etl"]);
+        // Runs that hold no processor each want an engine of their own.
+        let s = sup_with(json!({"max_engines": 2, "warm_engines": 8}));
+        s.enqueue_many(
+            (1..=3)
+                .map(|i| {
+                    let mut q = queued(i, "stream", i);
+                    q.holds_processor = false;
+                    q
+                })
+                .collect(),
+        );
+        assert_eq!(plan(&s).len(), 3);
+    }
+
+    #[test]
+    fn a_warm_engine_starts_for_a_run_waiting_only_on_a_processor() {
+        let s = sup_with(json!({"max_engines": 1, "warm_engines": 3}));
+        insert(&s, served("busy", "etl", 0));
+        s.enqueue(queued(1, "etl", 1));
+        assert_eq!(run_of(decide(&s, "busy", "etl")), Some(1));
+        s.enqueue(queued(2, "report", 2));
+        assert_eq!(plan(&s), vec!["report"], "warmed ahead of a free processor");
+        assert!(evicted_none(&s));
+    }
+
+    fn evicted_none(s: &Supervisor) -> bool {
+        s.inner
+            .lock()
+            .unwrap()
+            .engines
+            .values()
+            .all(|e| !e.exit_requested)
+    }
+
+    /// The spec's scenario: one processor busy, an idle warm engine for the
+    /// waiting run's module; and warm engines full with no engine for it.
+    #[test]
+    fn waiting_runs_say_what_they_wait_for() {
+        let s = sup_with(json!({"max_engines": 1, "warm_engines": 2}));
+        insert(&s, served("busy", "etl", 0));
+        insert(&s, served("idle", "report", 0));
+        s.enqueue(queued(1, "etl", 1));
+        assert_eq!(run_of(decide(&s, "busy", "etl")), Some(1));
+        s.enqueue(queued(2, "report", 2));
+        let marks = s.take_waiting_marks();
+        assert_eq!(marks, vec![(2, NO_FREE_PROCESSOR.to_string())]);
+        let (_, line, _) = s.queue_snapshot(10);
+        assert_eq!(line[0].reason.as_deref(), Some(NO_FREE_PROCESSOR));
+        // A run that holds no processor, for a module with no engine, while
+        // both warm engines are busy: it waits for a warm engine.
+        {
+            let mut inner = s.inner.lock().unwrap();
+            let e = inner.engines.get_mut("idle").unwrap();
+            e.current_run = Some(77);
+            e.holds_processor = false;
+        }
+        let mut watch = queued(3, "stream", 3);
+        watch.holds_processor = false;
+        s.enqueue(watch);
+        let marks = s.take_waiting_marks();
+        assert!(
+            marks.contains(&(3, NO_WARM_ENGINE.to_string())),
+            "{marks:?}"
+        );
+        assert!(!marks.iter().any(|(_, r)| r == "no engine slot"));
+    }
+
+    /// The listing marks a run that holds no processor, and the busy-processor
+    /// gauge counts runs and jobs that hold one.
+    #[test]
+    fn the_listing_and_the_gauge_tell_processor_runs_apart() {
+        let s = sup_with(json!({"max_engines": 2, "warm_engines": 4}));
+        insert(&s, served("etl", "etl", 0));
+        insert(&s, served("w", "stream", 0));
+        insert(&s, served("hooks", "a", 0));
+        s.enqueue(queued(1, "etl", 1));
+        let mut watch = queued(2, "stream", 2);
+        watch.holds_processor = false;
+        s.enqueue(watch);
+        assert_eq!(run_of(decide(&s, "etl", "etl")), Some(1));
+        assert_eq!(run_of(decide(&s, "w", "stream")), Some(2));
+        s.inner.lock().unwrap().jobs.push_back(QueuedJob {
+            key: key("a"),
+            payload: json!({}),
+        });
+        assert!(matches!(decide(&s, "hooks", "a"), WorkDecision::Job(_)));
+        let snap = s.engines_snapshot();
+        let by_id = |id: &str| snap.iter().find(|e| e.id == id).unwrap();
+        assert!(by_id("etl").holds_processor);
+        assert!(!by_id("w").holds_processor && by_id("w").status == "running");
+        assert_eq!(
+            crate::metrics::processors_busy_of(&snap),
+            2,
+            "etl's run and the job"
+        );
+        assert_eq!(s.processors_busy(), 2, "the supervisor agrees");
+    }
+
+    /// An earlier run whose module has a busy engine does not make an idle
+    /// engine give up its warm slot: that would only start a second copy.
+    #[test]
+    fn an_engine_does_not_yield_to_a_module_that_has_one() {
+        let s = sup_with(json!({"max_engines": 2, "warm_engines": 2}));
+        insert(&s, served("a", "a", 0));
+        insert(&s, served("b", "b", 0));
+        s.enqueue(queued(1, "a", 1));
+        assert_eq!(run_of(decide(&s, "a", "a")), Some(1));
+        s.enqueue(queued(2, "a", 2)); // a's engine is busy with run 1
+        s.enqueue(queued(3, "b", 3));
+        assert_eq!(
+            run_of(decide(&s, "b", "b")),
+            Some(3),
+            "b runs its own, no yield"
+        );
+        assert_eq!(s.counters.exited(ExitReason::Yielded), 0);
+    }
+
+    /// With warm engines full, a duplicate is evicted before any module's only
+    /// engine.
+    #[test]
+    fn eviction_takes_a_duplicate_before_a_modules_only_engine() {
+        let s = sup_with(json!({"max_engines": 1, "warm_engines": 3}));
+        insert(&s, served("lonely", "b", 99)); // idle longest, but b's only engine
+        insert(&s, served("c1", "c", 5));
+        insert(&s, served("c2", "c", 1));
+        let inner = s.inner.lock().unwrap();
+        assert_eq!(inner.eviction_victim(&key("a")).as_deref(), Some("c1"));
+    }
+
+    /// Every module in line gets its first engine before any gets a second.
+    #[test]
+    fn every_module_gets_an_engine_before_any_gets_two() {
+        if cpu_count() < 2 {
+            return;
+        }
+        // Module a alone could use two engines (two processors), but three
+        // warm engines go first to one each.
+        let s = sup_with(json!({"max_engines": 2, "warm_engines": 3}));
+        for (i, m) in ["a", "a", "a", "b", "c"].iter().enumerate() {
+            s.enqueue(queued(i as i64 + 1, m, i as i64));
+        }
+        let mut started = plan(&s);
+        started.sort();
+        assert_eq!(started, vec!["a", "b", "c"]);
+    }
+
+    /// Processors full but warm engines with room: a run that may go remote
+    /// is offered to a worker, not kept for a local engine to warm up and wait.
+    #[test]
+    fn runs_spill_to_workers_when_processors_are_full() {
+        let s = sup_with(json!({"max_engines": 1, "warm_engines": 3}));
+        s.sync_worker(7, "w7", 2, "online", [1i64].into_iter().collect());
+        insert(&s, served("busy", "etl", 0));
+        s.enqueue(queued(1, "etl", 1));
+        assert_eq!(run_of(decide(&s, "busy", "etl")), Some(1));
+        let mut remote = queued(2, "report", 2);
+        remote.remote_ok = true;
+        s.enqueue(remote);
+        let (mut demand, _) = s.collect_demand();
+        let mut inner = s.inner.lock().unwrap();
+        let (_, spills) = s.plan_capacity(&mut inner, &mut demand);
+        assert_eq!(
+            spills
+                .iter()
+                .map(|(k, n, _)| (k.module.as_str(), *n))
+                .collect::<Vec<_>>(),
+            vec![("report", 1)]
+        );
+    }
+
+    #[test]
+    fn fewer_processors_stop_no_engine() {
+        if cpu_count() < 3 {
+            return;
+        }
+        let s = sup_with(json!({"max_engines": 3}));
+        for (i, id) in ["a", "b", "c"].iter().enumerate() {
+            insert(&s, served(id, id, 0));
+            s.enqueue(queued(i as i64 + 1, id, i as i64));
+            assert!(
+                matches!(decide(&s, id, id), WorkDecision::Run(_)),
+                "{id} runs"
+            );
+        }
+        s.set_max_engines(1);
+        assert_eq!(
+            s.warm_engines(),
+            3,
+            "warm engines are not lowered with processors"
+        );
+        {
+            let inner = s.inner.lock().unwrap();
+            assert!(inner
+                .engines
+                .values()
+                .all(|e| !e.exit_requested && e.drained_at.is_none()));
+        }
+        for id in 1..=3 {
+            s.run_finished(id);
+        }
+        // All three stay warm: asking again is a wait, not an exit.
+        for id in ["a", "b", "c"] {
+            assert!(
+                matches!(decide(&s, id, id), WorkDecision::Wait),
+                "{id} stays"
+            );
+        }
+        assert_eq!(s.inner.lock().unwrap().engines.len(), 3);
+    }
+
+    #[test]
+    fn fewer_warm_engines_ask_idle_engines_to_exit() {
+        let s = sup_with(json!({"max_engines": 1, "warm_engines": 5}));
+        for id in ["a", "b", "c", "d", "e"] {
+            insert(&s, served(id, id, 0));
+        }
+        {
+            let mut inner = s.inner.lock().unwrap();
+            for (id, run) in [("a", 1), ("b", 2), ("c", 3)] {
+                let e = inner.engines.get_mut(id).unwrap();
+                e.current_run = Some(run);
+                e.holds_processor = false;
+            }
+        }
+        s.set_warm_engines(3);
+        let inner = s.inner.lock().unwrap();
+        let mut exiting: Vec<_> = inner
+            .engines
+            .values()
+            .filter(|e| e.exit_reason == Some(ExitReason::OverCapacity))
+            .map(|e| e.id.as_str())
+            .collect();
+        exiting.sort();
+        assert_eq!(exiting, vec!["d", "e"], "the idle ones");
+    }
+
+    #[test]
+    fn processors_raise_warm_engines_but_warm_engines_cannot_go_below_them() {
+        if cpu_count() < 4 {
+            return;
+        }
+        let s = sup_with(json!({"max_engines": 1, "warm_engines": 2}));
+        s.set_max_engines(4);
+        assert_eq!((s.max_engines(), s.warm_engines()), (4, 4));
+        s.set_warm_engines(2);
+        assert_eq!(s.warm_engines(), 4, "never below the processors");
+    }
+
+    #[test]
+    fn warm_engines_default_to_one_per_module_capped() {
+        // The spec's scenarios: 9 modules on 4 CPUs with 2 processors; 2
+        // modules with 1; a configured value below the processors.
+        assert_eq!(resolve_warm_engines(None, 9, 2, 4), 8);
+        assert_eq!(resolve_warm_engines(None, 2, 1, 4), 2);
+        assert_eq!(resolve_warm_engines(Some(1), 5, 3, 4), 3);
+        assert_eq!(
+            resolve_warm_engines(Some(20), 5, 3, 4),
+            20,
+            "configured, used as given"
+        );
+        assert_eq!(resolve_warm_engines(None, 0, 1, 4), 1, "nothing served yet");
+        // Through the supervisor, with the CPU clamp on processors.
+        let s = sup_with(json!({"max_engines": 1, "module_count": 3}));
+        assert_eq!(
+            (s.max_engines(), s.warm_engines()),
+            (1, 3.min(2 * cpu_count()).max(1))
+        );
+        let s = sup_with(json!({"max_engines": 1, "module_count": 3, "warm_engines": 5}));
+        assert_eq!(s.warm_engines(), 5);
+    }
+
+    #[test]
+    fn the_sizing_warning_compares_modules_with_warm_engines() {
+        let w = sizing_warning(9, 8).expect("warned");
+        assert!(w.contains("9 flow modules share 8 warm engine(s)"), "{w}");
+        assert_eq!(sizing_warning(8, 8), None);
+        assert!(warm_memory_warning(Some(9), 4)
+            .unwrap()
+            .contains("warm_engines 9"));
+        assert_eq!(
+            warm_memory_warning(Some(8), 4),
+            None,
+            "twice the CPUs is fine"
+        );
+        assert_eq!(
+            warm_memory_warning(None, 4),
+            None,
+            "the default never exceeds it"
+        );
+    }
+
+    #[test]
+    fn an_engine_on_a_job_is_busy_until_it_asks_again() {
+        let s = sup_with(json!({"max_engines": 2}));
+        insert(&s, served("hooks", "a", 99));
+        s.inner.lock().unwrap().jobs.push_back(QueuedJob {
+            key: key("a"),
+            payload: json!({"kind": "hooks"}),
+        });
+        assert!(matches!(decide(&s, "hooks", "a"), WorkDecision::Job(_)));
+        {
+            let inner = s.inner.lock().unwrap();
+            let e = &inner.engines["hooks"];
+            assert!(e.on_job && e.is_busy() && e.status() == "running");
+            assert_eq!(
+                inner.eviction_victim(&key("b")),
+                None,
+                "never evicted mid-job"
+            );
+            assert!(!inner.idle_engine_keys().contains(&key("a")), "not idle");
+        }
+        // Asking again ends the job.
+        assert!(matches!(decide(&s, "hooks", "a"), WorkDecision::Wait));
+        let inner = s.inner.lock().unwrap();
+        assert!(!inner.engines["hooks"].on_job);
+        assert_eq!(inner.eviction_victim(&key("b")).as_deref(), Some("hooks"));
     }
 }

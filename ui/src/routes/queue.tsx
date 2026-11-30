@@ -59,7 +59,8 @@ export function reasonText(row: Pick<InLine, "can_start" | "reason" | "position"
   if (reason.startsWith("resource:")) return `Waiting for ${reason.slice("resource:".length)}`;
   if (reason === "max_concurrent") return "At max_concurrent";
   if (reason === "backfill concurrency") return "At backfill concurrency";
-  if (reason === "no processor") return "No free processor";
+  if (reason === "no free processor" || reason === "no processor") return "No free processor";
+  if (reason === "no warm engine") return "No warm engine";
   if (reason === "no processor with matching code") return "No processor with matching code";
   return reason;
 }
@@ -167,6 +168,8 @@ function CapacityCard({ view }: { view: QueueView }) {
     queryFn: async () => unwrap(await api.GET("/api/settings", {})),
   });
   const { count, cap, load } = view.processors;
+  const warm = view.processors.warm ?? count;
+  const warmHint = view.processors.warm_cap_hint ?? 2 * cap;
   const all = view.processors.items;
   // The server's own processors; each worker's are listed below them.
   const items = all.filter((e) => (e.host ?? "server") === "server");
@@ -180,10 +183,22 @@ function CapacityCard({ view }: { view: QueueView }) {
     },
     onError: (e) => setError(e instanceof ApiError ? e.message : String(e)),
   });
-  const busy = items.filter((e) => e.status === "running").length;
+  const rewarm = useMutation({
+    mutationFn: async (n: number) => unwrap(await api.PATCH("/api/settings", { body: { warm_engines: n } })),
+    onSuccess: () => {
+      setError(null);
+      client.invalidateQueries({ queryKey: ["queue"] });
+      client.invalidateQueries({ queryKey: ["settings"] });
+    },
+    onError: (e) => setError(e instanceof ApiError ? e.message : String(e)),
+  });
+  // Runs (and jobs) holding a processor, as the server counts them: an engine
+  // can be busy with a run that holds none, or idle and warm.
+  const busy = view.processors.busy ?? items.filter((e) => e.status === "running").length;
   const draining = items.filter((e) => e.status === "draining").length;
   // Live engines fill the first slots; draining ones follow, past the count.
   const live = items.filter((e) => e.status !== "draining");
+  const warmInUse = live.length;
   const tiles: { n: number; engine?: EngineView }[] = [];
   for (let i = 0; i < Math.max(count, live.length); i++) tiles.push({ n: i + 1, engine: live[i] });
   for (const engine of items.filter((e) => e.status === "draining")) {
@@ -244,6 +259,40 @@ function CapacityCard({ view }: { view: QueueView }) {
             <Plus className="size-4" />
           </Button>
         </div>
+        <span className="ml-2 font-medium">Warm engines</span>
+        <div className="flex items-center overflow-hidden rounded-md border">
+          <Button
+            variant="ghost"
+            size="icon"
+            className="rounded-none"
+            aria-label={
+              warm <= count ? "Remove a warm engine (not below the processors)" : "Remove a warm engine"
+            }
+            disabled={warm <= count || rewarm.isPending}
+            onClick={() => rewarm.mutate(warm - 1)}
+          >
+            <Minus className="size-4" />
+          </Button>
+          <div className="min-w-24 border-x px-3 text-center leading-9" data-testid="warm-count">
+            <span className="font-mono text-base font-medium">{warmInUse}</span>
+            <span className="text-muted-foreground"> in use / {warm}</span>
+          </div>
+          <Button
+            variant="ghost"
+            size="icon"
+            className="rounded-none"
+            aria-label="Add a warm engine"
+            disabled={rewarm.isPending}
+            onClick={() => rewarm.mutate(warm + 1)}
+          >
+            <Plus className="size-4" />
+          </Button>
+        </div>
+        {warm > warmHint ? (
+          <span className="text-amber-700 dark:text-amber-300" data-testid="warm-memory-note">
+            Above twice the CPUs: each warm engine is a Python process, so watch memory.
+          </span>
+        ) : null}
       </div>
       {settings.data?.engine_saturation_risk ? (
         <div
@@ -472,10 +521,16 @@ function QueueExplainer() {
           later runs go ahead of it.
         </p>
         <p>
-          A processor is an engine process: it loads a flow's module when it takes that flow's run. The count
-          is saved in Settings and can't go above this machine's CPU count. Removing a processor never
-          interrupts a run: it finishes its current run, then exits. Processors bound how many runs execute at
-          once; tasks inside a run still run concurrently.
+          Processors bound how many runs execute at once, and can't go above this machine's CPU count; tasks
+          inside a run still run concurrently. Removing a processor never stops a run or an engine: runs
+          finish, and the next one waits for a free processor.
+        </p>
+        <p>
+          Warm engines are the engine processes kept ready, idle or busy. Each loads one flow module, so the
+          default is one per module, at most twice the CPU count. An engine waits, warm, for a free processor
+          instead of exiting; engines are stopped to make room only when warm engines run out. Removing a warm
+          engine lets a busy one finish its run first. A flow declared with holds_processor=False runs without
+          taking a processor, but still needs a warm engine.
         </p>
       </div>
     </details>

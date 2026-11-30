@@ -84,7 +84,15 @@ test("an upcoming run is due to its schedule, a retry, a backfill, or a delayed 
 });
 
 test("idle processors count free slots on hosts that are not offline", () => {
-  const base = { cap: 8, load: null, source: "settings" };
+  const base = {
+    cap: 8,
+    load: null,
+    source: "settings",
+    busy: 0,
+    warm: 4,
+    warm_source: "default",
+    warm_cap_hint: 16,
+  };
   expect(
     idleProcessors({
       ...base,

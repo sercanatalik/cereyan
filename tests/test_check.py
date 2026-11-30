@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 
+import pytest
+
 CLEAN = '''
 from datetime import date
 from cereyan import App, flow, task, Cron, Interval
@@ -265,11 +267,11 @@ def {name}():
 def test_more_modules_than_engines_is_a_warning(run_cli, write_module):
     for i in range(3):
         directory = write_module("lane", _module(f"p{i}", f"f{i}"), filename=f"m{i}.py").parent
-    (directory / "cereyan.toml").write_text("[server]\nmax_engines = 2\n")
+    (directory / "cereyan.toml").write_text("[server]\nwarm_engines = 2\n")
     report = report_of(run_cli("check", str(directory), "--json"))
     engines = [f for f in report["findings"] if f["kind"] == "engines"]
     assert len(engines) == 1 and engines[0]["level"] == "warning"
-    assert "3 flow modules share 2 engine(s)" in engines[0]["message"]
+    assert "3 flow modules share 2 warm engine(s)" in engines[0]["message"]
 
 
 def test_enough_engines_and_isolated_flows_are_not_warned_about(run_cli, write_module):
@@ -286,4 +288,34 @@ def once():
 ''', filename="m3.py")
     (directory / "cereyan.toml").write_text("[server]\nmax_engines = 3\n")
     report = report_of(run_cli("check", str(directory), "--json"))
+    assert not [f for f in report["findings"] if f["kind"] == "engines"], report["findings"]
+
+
+def test_the_default_warm_engines_cover_modules_up_to_twice_the_cpus(write_module, isolated_home, monkeypatch):
+    from cereyan import check
+    from cereyan.check import check_directory
+
+    for i in range(9):
+        directory = write_module("lane9", _module(f"q{i}", f"g{i}"), filename=f"m{i}.py").parent
+
+    def engines_findings(cpus):
+        monkeypatch.setattr(check, "_cpu_count", lambda: cpus)
+        return [f for f in check_directory(str(directory))["findings"] if f["kind"] == "engines"]
+
+    # 9 modules on 4 CPUs: the default is capped at 8.
+    [warning] = engines_findings(4)
+    assert "9 flow modules share 8 warm engine(s)" in warning["message"]
+    assert "default warm engines" in warning["message"]
+    # On 5 CPUs the cap is 10: every module keeps an engine, no warning.
+    assert engines_findings(5) == []
+
+
+def test_a_multi_module_project_on_defaults_is_not_warned_about(run_cli, write_module):
+    from cereyan.check import _cpu_count
+
+    if _cpu_count() < 2:
+        pytest.skip("three modules exceed the default cap on one CPU")
+    for i in range(3):
+        directory = write_module("plain", _module(f"r{i}", f"h{i}"), filename=f"m{i}.py").parent
+    report = report_of(run_cli("check", str(directory), "--json", "--strict"))
     assert not [f for f in report["findings"] if f["kind"] == "engines"], report["findings"]

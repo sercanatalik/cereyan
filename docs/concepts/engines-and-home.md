@@ -34,7 +34,7 @@ db.sqlite                              └── supervisor ──▶ engine pro
 
 `cereyan serve dir/` is one process hosting the HTTP API, the UI, the scheduler, the rules engine, the MCP endpoint, and the **supervisor**, which keeps a warm pool of **engine** child processes.
 
-- Each engine is bound to one Python module, imports it once, and executes runs of its flows one at a time. Because the import happens once, module-level state — an HTTP client and its connection pool, a warmed cache — is shared by every run that engine serves; see [fetching from an HTTP API](../guides/fetch-from-an-api.md). Engines are keyed by `(source_dir, module)`, where `source_dir` is the directory the module imports from (the served directory, for a flow in a sub-folder), and pooled up to `max_engines`, which the UI calls **processors** (default: 1, at most the machine's CPU count).
+- Each engine is bound to one Python module, imports it once, and executes runs of its flows one at a time. Because the import happens once, module-level state — an HTTP client and its connection pool, a warmed cache — is shared by every run that engine serves; see [fetching from an HTTP API](../guides/fetch-from-an-api.md). Engines are keyed by `(source_dir, module)`, where `source_dir` is the directory the module imports from (the served directory, for a flow in a sub-folder). Two numbers size the pool: **processors** (`max_engines`, default 1, at most the machine's CPU count) cap the runs executing at once, and **warm engines** (`warm_engines`) cap the engine processes kept ready, idle or busy. Warm engines default to one per served module, at most twice the CPU count, and never fewer than the processors.
 - An engine is recycled after `engine_max_runs` runs (default 100) or when its module file changes, so edits are picked up without restarting the server. `@flow(isolated=True)` gives every run of that flow a fresh process, terminated afterwards.
 - Engines report task-run transitions and logs in batches every 100 milliseconds (immediately on flow-level transitions) over one keep-alive connection, and heartbeat every five seconds per active run. Three missed heartbeats and a dead PID mark the run `Crashed`; it is rerun up to `crash_retries` times.
 - Cancelling a run moves it to `Cancelling`, tells the engine, waits `cancel_grace_secs`, sends SIGTERM, waits again, then SIGKILL. The engine raises `KeyboardInterrupt` in the flow so it can clean up. It reaches Python code and `time.sleep` on every platform; on Windows it cannot reach most blocking I/O, so a flow waiting there runs until the supervisor ends the process, which Windows does abruptly in place of SIGTERM.
@@ -46,17 +46,19 @@ db.sqlite                              └── supervisor ──▶ engine pro
 
 Every run the server starts waits in one queue, whatever made it: a schedule, a rule, the API, an agent, a backfill. A free engine takes the first run in line that can start, ordered by priority and then by how long it has waited. A run blocked by a resource or a cap is passed by later runs that can start, and the Queue page says so. When the first run that can start belongs to a module with no free engine and the pool is full, a free engine of another module exits to make room rather than take a later run of its own module, so a deep backfill of one module cannot hold up another.
 
-When more modules have runs waiting than there are processors, the server keeps the pool turning over without wasting starts:
+With more modules than processors, an engine whose module has a run waiting stays warm until a processor frees, rather than being stopped and started again. A free processor goes to the run first in line: an engine does not take a later run of its own while an earlier run of another module has an idle engine waiting for the same processor. A module with several runs that can execute at once gets more than one engine, but never more than there are processors.
 
-- It starts engines in the same order: the module whose run stands first in line gets the free processor.
-- A new engine has paid for its Python start and the import of its module, so it runs a run of its own module before it can give up its processor, and it is never chosen to make room for another module.
-- When a processor has to be freed, the engine that has been idle longest is asked to exit, at most one per pass.
+When warm engines run out, the server keeps the pool turning over without wasting starts:
+
+- Every module with work gets its first engine before any gets a second, in line order.
+- A new engine has paid for its Python start and the import of its module, so it runs a run of its own module before it can give up its slot, and it is never chosen to make room for another module.
+- An engine gives up its slot only for a module that has no engine at all, and the one asked to exit is a duplicate of a module that has another before any module's only engine, then the one idle longest, at most one per pass.
 - Every engine that leaves the pool is waited on, so none is left behind as a zombie process. One that has not exited 10 seconds after leaving is killed, unless it asked for work again because the instruction to exit never reached it.
 - If engine processes cannot be started, for example because the machine has hit its process limit, the server waits before trying again, doubling the wait up to a minute, and `GET /api/health` reports the server unhealthy until a start succeeds, or for two minutes after the last failure once nothing is left to start.
 
-Each module needs its own engine, and a long-running flow holds one for as long as its run lasts, so a pool smaller than the number of modules with work trades throughput for starts. Set `CEREYAN_LOG=debug` to log every engine exit with its reason (`evicted`, `yielded`, `max_runs`, `stale_module`, `over_capacity`, `worker_offline`, `shutdown`, `resetting`). A module whose engines give up their processor more than 10 times in a minute is logged without it.
+Each module needs its own engine, and a long-running flow holds one for as long as its run lasts, so warm engines fewer than the modules with work trade throughput for starts. A flow that holds a run open but mostly waits, such as a stream watcher, can say `@flow(holds_processor=False)`: its runs execute without taking a processor, so they do not crowd out other work, but each still needs a warm engine. Keep it to flows that wait; CPU-heavy work marked this way oversubscribes the CPUs. Set `CEREYAN_LOG=debug` to log every engine exit with its reason (`evicted`, `yielded`, `max_runs`, `stale_module`, `over_capacity`, `worker_offline`, `shutdown`, `resetting`). A module whose engines give up their processor more than 10 times in a minute is logged without it.
 
-The Queue page shows the pool as **processors**: add or remove them there, or with `PATCH /api/settings {"max_engines": n}`. The change applies at once and is written to `[server] max_engines`. Removing a busy processor never interrupts its run: it is marked *draining*, finishes the run, then exits. The count cannot go above the machine's CPU count, so work that mostly waits on the network gets its parallelism from concurrent tasks inside a run rather than from more processors. A new server starts with one processor; `--max-engines`, `[server] max_engines`, or the Queue page raise it.
+The Queue page shows both numbers and changes them: processors, or `PATCH /api/settings {"max_engines": n}`, and warm engines, or `PATCH /api/settings {"warm_engines": n}`. Each applies at once and is written under `[server]` in `cereyan.toml`. Removing a processor stops nothing: runs executing above the new count finish, and the next run waits for a free processor. Removing a warm engine asks an idle one to exit, or marks a busy one *draining*: it finishes its run, then exits. Processors cannot go above the machine's CPU count, so work that mostly waits on the network gets its parallelism from concurrent tasks inside a run, or from `holds_processor=False`, rather than from more processors. Warm engines have no hard cap; above twice the CPU count the server warns, since each one is a Python process (watch `cereyan_engines_resident_bytes`). Setting `warm_engines` to the processor count restores the smaller footprint of earlier versions.
 
 ![The Queue page: a Processors card showing four idle processors of 14 CPUs with add and remove buttons and a CPU gauge, an empty In line table, and three runs for later under Joining the line](../images/queue.png)
 
@@ -73,7 +75,7 @@ groups:
   - name: cereyan
     rules:
       # Engines are started and discarded instead of running: the pool is smaller
-      # than the modules with work. Raise max_engines.
+      # than the modules with work. Raise warm_engines.
       - alert: CereyanEngineChurn
         expr: rate(cereyan_engine_exits_total{reason=~"evicted|yielded"}[5m]) > 0.2
         for: 10m
@@ -83,7 +85,7 @@ groups:
         for: 5m
 ```
 
-When the served flows have more modules than `max_engines`, `cereyan serve` prints a warning at startup naming both numbers, and `cereyan check` reports it from `[server] max_engines` in `cereyan.toml`.
+`cereyan_warm_engines_max` and `cereyan_processors_busy` report the two budgets, and `GET /api/engines` marks a run that holds no processor with `holds_processor: false`. A run that could start but has no engine is marked waiting, with reason `no free processor` or `no warm engine`. When the served flows have more modules than warm engines, `cereyan serve` prints a warning at startup naming both numbers, and `cereyan check` reports it from `[server] warm_engines` in `cereyan.toml` or the default for that module count.
 
 ## Workers on other machines
 
