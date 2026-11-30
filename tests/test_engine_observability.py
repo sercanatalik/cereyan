@@ -5,6 +5,7 @@ commands that act on them: GET /api/engines, the metrics, the sizing warning,
 from __future__ import annotations
 
 import json
+import sys
 import time
 import urllib.request
 
@@ -115,7 +116,11 @@ def test_metrics_report_the_pool(lane):
     assert metric(text, "cereyan_engines_retiring") >= 0
     assert metric(text, "cereyan_runs_late") == 0
     assert metric(text, "cereyan_runs_late_oldest_seconds") == 0
-    assert metric(text, "cereyan_engines_resident_bytes") > 1_000_000
+    if sys.platform.startswith(("linux", "darwin")):
+        assert metric(text, "cereyan_engines_resident_bytes") > 1_000_000
+    else:
+        # Not readable here: the gauge is left out rather than reported as zero.
+        assert "cereyan_engines_resident_bytes" not in text
 
 
 def test_the_server_warns_when_modules_outnumber_engines(isolated_home, tmp_path):
