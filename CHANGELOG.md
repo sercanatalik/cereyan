@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.4.1 (2026-11-30)
+
+- **Fix: a server restart dropped every concurrency slot and resource.** A run still executing at restart was re-attached to its engine without the resources it held, and runs waiting in line were queued again with no resource needs, at priority 0 and at the back of the line. After a restart a `max_concurrent=1` flow could run several runs at once, `on_overlap="skip"` stopped skipping (leaving a Late run per tick), and `[resources]`, tag and backfill limits did not apply to those runs. An adopted run now holds its flow's slot and its other resources again, and a run queued again at startup keeps its needs, its priority and its place in line. Runs already waiting before the restart stay queued; `on_overlap` applies to runs that become due afterwards. **If you upgrade with a backlog waiting,** it now drains within its limits, one at a time for a one-at-a-time flow, oldest first; `cereyan runs cancel --late` or a `start_deadline` clears a backlog you no longer want. Two runs of a one-at-a-time flow already executing at upgrade both finish, and the slot reads 2 of 1 until they do.
+- **Fix: engines were started for queued runs their limits would not let start.** Three queued runs of a one-at-a-time flow asked for three engines. Queued runs are now counted against what their resources leave free together, in line order.
+- **Fix: `cereyan check` and `cereyan serve` warned `unknown key 'warm_engines' in [server]`.** The value was applied; the key was missing from the known keys.
+
 ## 3.4.0 (2026-11-30)
 
 - **Dependencies upgraded** to their newest compatible releases: Rust crates (among them `pyo3` 0.29.3, `hyper` 1.13, `rustls` 0.23.46), Python packages, and the UI's packages (React 19.3, Biome 2.6). The `cereyan[pydantic-ai]` extra is tested from `pydantic-ai-slim` 2.36 through 2.77, including 2.60's change to how a retried tool call reaches the model, which durable agents replay unchanged.

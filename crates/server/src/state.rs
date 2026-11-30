@@ -462,14 +462,12 @@ impl AppState {
                             .map(|t| t <= now_micros())
                             .unwrap_or(true)
                     {
+                        // Queued as dispatch queues it, needs and place in
+                        // line included. The overlap policy is not applied
+                        // again: the run was admitted before the restart.
                         let options = cereyan_core::FlowOptions::from_map(&flow.options);
-                        self.supervisor.enqueue_simple(
-                            run.id,
-                            flow.id,
-                            options.may_run_remotely(),
-                            key,
-                            options.holds_processor(),
-                        );
+                        crate::dispatch::declare_limits(self, flow, &options, &run);
+                        crate::dispatch::queue_run(self, &run, flow, &options, None);
                     }
                 }
                 StateType::Paused => {
@@ -493,9 +491,13 @@ impl AppState {
                             .unwrap_or(false);
                     if alive {
                         self.index.adopt_run(&run, key.clone());
-                        let holds =
-                            cereyan_core::FlowOptions::from_map(&flow.options).holds_processor();
-                        self.supervisor.adopt(&run, key, holds);
+                        // It holds what `take_work` gave it under the previous
+                        // server: its flow's slot and its other resources.
+                        let options = cereyan_core::FlowOptions::from_map(&flow.options);
+                        crate::dispatch::declare_limits(self, flow, &options, &run);
+                        let needs = crate::dispatch::run_needs(self, flow, &options, &run);
+                        self.supervisor
+                            .adopt(&run, key, options.holds_processor(), &needs);
                     } else {
                         self.index.adopt_run(&run, key);
                         // Through the crash chain, so the run is retried (or

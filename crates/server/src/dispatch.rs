@@ -81,10 +81,10 @@ pub fn enqueue_run(state: &Arc<AppState>, run: &Run, flow: &Flow, not_before: Op
         return;
     }
     let options = FlowOptions::from_map(&flow.options);
+    declare_limits(state, flow, &options, run);
     if let Some(cap) = options.max_concurrent {
         if cap > 0 {
             let name = flow_cap_resource(flow);
-            state.supervisor.set_total(&name, cap as f64);
             if !state.supervisor.available(&name, 1.0) {
                 match options.on_overlap.as_str() {
                     "skip" => {
@@ -133,13 +133,6 @@ pub fn enqueue_run(state: &Arc<AppState>, run: &Run, flow: &Flow, not_before: Op
             }
         }
     }
-    if let Some(b) = run.backfill_id {
-        if let Ok(Some(backfill)) = state.store.get_backfill(b) {
-            state
-                .supervisor
-                .set_total(&backfill_resource(b), backfill.concurrency.max(1) as f64);
-        }
-    }
     // A run made by hand under a flow deadline: scheduled runs are armed by the
     // scheduler from their due time instead.
     if run.schedule_id.is_none() {
@@ -150,6 +143,39 @@ pub fn enqueue_run(state: &Arc<AppState>, run: &Run, flow: &Flow, not_before: Op
             );
         }
     }
+    queue_run(state, run, flow, &options, not_before);
+    state.supervisor.ensure_capacity(state);
+}
+
+/// Declare the totals of the limits a run of `flow` is held to: the flow's
+/// concurrency slot and its backfill's concurrency. Totals live in memory, so
+/// every path that queues or adopts a run declares them, startup included.
+pub fn declare_limits(state: &AppState, flow: &Flow, options: &FlowOptions, run: &Run) {
+    if let Some(cap) = options.max_concurrent.filter(|c| *c > 0) {
+        state
+            .supervisor
+            .set_total(&flow_cap_resource(flow), cap as f64);
+    }
+    if let Some(b) = run.backfill_id {
+        if let Ok(Some(backfill)) = state.store.get_backfill(b) {
+            state
+                .supervisor
+                .set_total(&backfill_resource(b), backfill.concurrency.max(1) as f64);
+        }
+    }
+}
+
+/// Put a run in line with everything dispatch holds it to: its priority, its
+/// place in line, its resource needs and its preferred worker. The one way a
+/// run is queued, for a new run and for one found waiting at startup alike;
+/// the overlap policy is the caller's business, and so is `ensure_capacity`.
+pub fn queue_run(
+    state: &AppState,
+    run: &Run,
+    flow: &Flow,
+    options: &FlowOptions,
+    not_before: Option<i64>,
+) {
     let priority = effective_priority(state, flow, run);
     if priority != run.priority {
         let _ = state.store.set_run_priority(run.id, priority);
@@ -172,7 +198,7 @@ pub fn enqueue_run(state: &Arc<AppState>, run: &Run, flow: &Flow, not_before: Op
         key,
         priority,
         order: run.scheduled_time.unwrap_or(run.created_at),
-        needs: run_needs(state, flow, &options, run),
+        needs: run_needs(state, flow, options, run),
         not_before,
         flow_id: flow.id,
         remote_ok: options.may_run_remotely(),
@@ -180,7 +206,6 @@ pub fn enqueue_run(state: &Arc<AppState>, run: &Run, flow: &Flow, not_before: Op
         prefer_worker,
         prefer_until: cereyan_core::now_micros() + STICKY_MICROS,
     });
-    state.supervisor.ensure_capacity(state);
 }
 
 /// `on_overlap="cancel_old"`: every other non-terminal run of the flow makes
@@ -885,6 +910,117 @@ mod priority_tests {
             let item = state.supervisor.queued_item(id).expect("queued");
             assert_eq!(item.holds_processor, expected, "{name}");
         }
+    }
+
+    /// A flow limited to one run at a time, and a run of it in `state`.
+    fn limited_flow_and_run(
+        state: &AppState,
+        run_state: StateType,
+        priority: i64,
+        scheduled: Option<i64>,
+    ) -> (Flow, i64) {
+        let mut opts = serde_json::Map::new();
+        opts.insert("max_concurrent".into(), serde_json::json!(1));
+        opts.insert("on_overlap".into(), serde_json::json!("skip"));
+        state
+            .store
+            .upsert_flow_full(cereyan_store::UpsertFlow {
+                project: "p".into(),
+                name: "stream".into(),
+                module: "m".into(),
+                source_dir: "/tmp".into(),
+                description: None,
+                tags: "[]".into(),
+                parameter_schema: "{}".into(),
+                options: serde_json::Value::Object(opts).to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        let flow = upstream_of(state, "stream");
+        let (id, _) = state
+            .store
+            .create_run_full(cereyan_store::CreateRun {
+                flow_id: flow.id,
+                name: format!("r-{priority}-{}", scheduled.unwrap_or(0)),
+                parameters: "{}".into(),
+                tags: "[]".into(),
+                created_by: "test".into(),
+                priority,
+                initial_state: Some(State::new(run_state)),
+                scheduled_time: scheduled,
+                ..Default::default()
+            })
+            .unwrap();
+        (flow, id)
+    }
+
+    fn slot_used(state: &AppState, flow: &Flow) -> Option<f64> {
+        state.supervisor.resources_snapshot()[flow_cap_resource(flow)]["used"].as_f64()
+    }
+
+    /// A run found waiting at startup is queued as dispatch queues it: with
+    /// its flow's slot in its needs, its priority, and its place in line.
+    #[test]
+    fn a_run_requeued_at_startup_keeps_its_needs_and_its_place() {
+        let dir = TempDir::new().unwrap();
+        let state = state_with_flows(&dir, &[("p", "etl", None, None)]);
+        let due = cereyan_core::now_micros() - 90_000_000;
+        let (flow, id) = limited_flow_and_run(&state, StateType::Scheduled, 5, Some(due));
+        state.reconcile().unwrap();
+        let item = state.supervisor.queued_item(id).expect("queued at startup");
+        assert_eq!(item.needs, vec![(flow_cap_resource(&flow), 1.0)]);
+        assert_eq!((item.priority, item.order), (5, due));
+        assert_eq!(
+            slot_used(&state, &flow),
+            Some(0.0),
+            "declared, and free until it runs"
+        );
+        // Admitted before the restart: still Scheduled, not Skipped.
+        let run = state.store.get_run(id).unwrap().unwrap();
+        assert_eq!(run.state.state_type, StateType::Scheduled);
+    }
+
+    /// A run executing at startup holds its flow's slot again, a new run of
+    /// the flow is skipped while it does, and its end frees the slot.
+    #[test]
+    fn an_adopted_run_holds_its_slot_until_it_ends() {
+        let dir = TempDir::new().unwrap();
+        let state = state_with_flows(&dir, &[("p", "etl", None, None)]);
+        let (flow, id) = limited_flow_and_run(&state, StateType::Scheduled, 0, None);
+        for next in [StateType::Pending, StateType::Running] {
+            state.transition_run(id, State::new(next), false).unwrap();
+        }
+        // Its engine: this process, which is certainly alive.
+        state
+            .store
+            .set_run_engine(
+                id,
+                Some(std::process::id() as i64),
+                Some("engine-1-1".into()),
+            )
+            .unwrap();
+        state.reconcile().unwrap();
+        assert_eq!(slot_used(&state, &flow), Some(1.0));
+        // The next run of the flow meets the overlap policy.
+        let (next, _) = state
+            .store
+            .create_run_full(cereyan_store::CreateRun {
+                flow_id: flow.id,
+                name: "next".into(),
+                parameters: "{}".into(),
+                tags: "[]".into(),
+                created_by: "test".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let run = state.store.get_run(next).unwrap().unwrap();
+        enqueue_run(&state, &run, &flow, None);
+        assert_eq!(
+            state.store.get_run(next).unwrap().unwrap().state.name,
+            "Skipped"
+        );
+        state.supervisor.run_finished(id);
+        assert_eq!(slot_used(&state, &flow), Some(0.0));
     }
 
     /// A run takes its own priority when nothing depends on it.

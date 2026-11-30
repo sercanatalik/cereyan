@@ -180,3 +180,23 @@ def test_metrics_public_sources(tmp_path, monkeypatch):
     monkeypatch.setenv("CEREYAN_METRICS_PUBLIC", "maybe")
     with pytest.raises(serve_mod.CereyanError, match="CEREYAN_METRICS_PUBLIC"):
         serve_mod._metrics_public(bare)
+
+
+def test_every_server_key_serve_reads_is_a_known_key(tmp_path, capsys):
+    """A key `serve.py` reads from `[server]` must never be reported as unknown."""
+    import inspect
+    import re
+
+    from cereyan import config
+
+    source = inspect.getsource(serve_mod)
+    read = set(re.findall(r'settings\.get\("([a-z_]+)"', source))
+    read |= set(re.findall(r'from_file\("server", "([a-z_]+)"', source))
+    assert {"max_engines", "warm_engines", "engine_max_runs"} <= read, "the scan found too little"
+    assert read <= config.KNOWN_KEYS["server"], sorted(read - config.KNOWN_KEYS["server"])
+
+    (tmp_path / "cereyan.toml").write_text("[server]\nwarm_engines = 12\nwarm_engnes = 3\n")
+    assert config.server_settings(str(tmp_path))["warm_engines"] == 12
+    err = capsys.readouterr().err
+    assert "unknown key 'warm_engines'" not in err
+    assert "unknown key 'warm_engnes' in [server]" in err

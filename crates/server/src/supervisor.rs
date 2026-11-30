@@ -1654,29 +1654,6 @@ impl Supervisor {
     }
 
     /// Convenience for callers that only know the run and key.
-    pub fn enqueue_simple(
-        &self,
-        run_id: i64,
-        flow_id: i64,
-        remote_ok: bool,
-        key: EngineKey,
-        holds_processor: bool,
-    ) {
-        self.enqueue(QueuedRun {
-            run_id,
-            key,
-            priority: 0,
-            order: cereyan_core::now_micros(),
-            needs: Vec::new(),
-            not_before: None,
-            flow_id,
-            remote_ok,
-            prefer_worker: None,
-            prefer_until: 0,
-            holds_processor,
-        });
-    }
-
     pub fn enqueue_job(&self, key: EngineKey, payload: serde_json::Value) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.jobs.push_back(QueuedJob { key, payload });
@@ -1892,8 +1869,16 @@ impl Supervisor {
 
     /// Track an engine that a previous server started. `holds_processor`
     /// comes from the run's flow, so a run that holds none keeps not counting.
-    pub fn adopt(&self, run: &Run, key: EngineKey, holds_processor: bool) {
+    pub fn adopt(&self, run: &Run, key: EngineKey, holds_processor: bool, needs: &[(String, f64)]) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // Lock order: `inner`, then `resources`. Taken unconditionally, like a
+        // lease already granted: the run is executing whatever the totals say.
+        if !needs.is_empty() {
+            self.resources
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .acquire(run.id, needs);
+        }
         let id = run
             .engine_id
             .clone()
@@ -1994,12 +1979,24 @@ impl Supervisor {
         let horizon = now + crate::scheduler::PREWARM_SECS * 1_000_000;
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let resources = self.resources.lock().unwrap_or_else(|e| e.into_inner());
+        // What runs earlier in line would take: a run counts as demand only if
+        // its resources still have room after those, so three queued runs of a
+        // one-at-a-time flow ask for one engine, not three.
+        let mut claimed: HashMap<&str, f64> = HashMap::new();
         for q in inner.queue.values() {
             if q.not_before.map(|t| t > horizon).unwrap_or(false) {
                 continue;
             }
-            if resources.can_acquire(&q.needs).is_some() {
-                continue;
+            if !q.needs.is_empty() {
+                let fits = q.needs.iter().all(|(n, a)| {
+                    resources.free(n) - claimed.get(n.as_str()).copied().unwrap_or(0.0) + 1e-9 >= *a
+                });
+                if !fits {
+                    continue;
+                }
+                for (n, a) in &q.needs {
+                    *claimed.entry(n.as_str()).or_insert(0.0) += a;
+                }
             }
             if let Some(w) = q.prefer_worker.filter(|_| q.prefer_until > now) {
                 preferred.push((q.key.clone(), w));
@@ -3899,8 +3896,8 @@ mod idle_key_tests {
     #[test]
     fn adoption_keeps_whether_a_run_holds_a_processor() {
         let s = sup_with_cap(1);
-        s.adopt(&busy_run(98), k("stream"), false);
-        s.adopt(&busy_run(99), k("etl"), true);
+        s.adopt(&busy_run(98), k("stream"), false, &[]);
+        s.adopt(&busy_run(99), k("etl"), true, &[]);
         assert_eq!(
             s.inner.lock().unwrap().processors_busy(),
             1,
@@ -3913,6 +3910,23 @@ mod idle_key_tests {
             "reset at run end"
         );
         assert_eq!(inner.processors_busy(), 1);
+    }
+
+    /// Two adopted runs of a one-at-a-time flow both hold the slot: it reads
+    /// over its total, and a third run cannot take it until they end.
+    #[test]
+    fn adopted_runs_over_a_limit_block_the_next() {
+        let s = sup_with_cap(4);
+        s.set_total("flow:p/f", 1.0);
+        let slot = vec![("flow:p/f".to_string(), 1.0)];
+        s.adopt(&busy_run(98), k("etl"), true, &slot);
+        s.adopt(&busy_run(99), k("etl"), true, &slot);
+        assert_eq!(s.resources_snapshot()["flow:p/f"]["used"], 2.0);
+        assert!(!s.available("flow:p/f", 1.0));
+        s.run_finished(98);
+        assert!(!s.available("flow:p/f", 1.0), "one still holds it");
+        s.run_finished(99);
+        assert!(s.available("flow:p/f", 1.0));
     }
 
     /// A run in `Running`, for adopting a busy engine.
@@ -3977,7 +3991,7 @@ mod idle_key_tests {
     #[test]
     fn a_full_pool_with_only_a_busy_engine_marks_every_run() {
         let s = sup_with_cap(1);
-        s.adopt(&busy_run(99), k("other"), true);
+        s.adopt(&busy_run(99), k("other"), true, &[]);
         assert_eq!(s.max_engines(), 1, "cap should be one engine");
         for i in 1..=3 {
             s.enqueue(run_in(i, "etl"));
@@ -3998,7 +4012,7 @@ mod idle_key_tests {
     fn a_matching_idle_engine_clears_the_slot_shortage() {
         let s = sup_with_cap(2);
         // An engine that exists but is idle: adopted then released.
-        s.adopt(&busy_run(99), k("etl"), true);
+        s.adopt(&busy_run(99), k("etl"), true, &[]);
         {
             let mut inner = s.inner.lock().unwrap();
             for e in inner.engines.values_mut() {
@@ -4022,7 +4036,7 @@ mod idle_key_tests {
     #[test]
     fn the_queue_page_reports_an_idle_engine_for_a_matching_key() {
         let s = sup_with_cap(1);
-        s.adopt(&busy_run(99), k("etl"), true);
+        s.adopt(&busy_run(99), k("etl"), true, &[]);
         {
             // One engine, idle: the pool is full, so `room` is false and the
             // answer turns on whether the run's key matches.
@@ -4056,7 +4070,7 @@ mod idle_key_tests {
     #[test]
     fn the_queue_page_reports_a_shortage_for_every_key() {
         let s = sup_with_cap(1);
-        s.adopt(&busy_run(99), k("etl"), true); // stays busy
+        s.adopt(&busy_run(99), k("etl"), true, &[]); // stays busy
         s.enqueue(run_in(1, "etl"));
         s.enqueue(run_in(2, "ml"));
 
@@ -5557,6 +5571,54 @@ mod warm_engine_tests {
                 .collect::<Vec<_>>(),
             vec![("report", 1)]
         );
+    }
+
+    fn limited(run_id: i64, module: &str, order: i64, resource: &str) -> QueuedRun {
+        let mut q = queued(run_id, module, order);
+        q.needs = vec![(resource.to_string(), 1.0)];
+        q
+    }
+
+    /// Demand counts queued runs against what their resources leave free
+    /// together, in line order.
+    #[test]
+    fn demand_follows_resource_limits() {
+        let pending = |s: &Supervisor| -> Vec<(String, usize)> {
+            let (demand, _) = s.collect_demand();
+            demand
+                .into_iter()
+                .map(|d| (d.key.module, d.pending))
+                .collect()
+        };
+        // Three queued runs of a one-at-a-time flow: one engine's worth.
+        let s = sup_with(json!({"max_engines": 1, "warm_engines": 8}));
+        s.set_total("flow:p/f", 1.0);
+        for i in 1..=3 {
+            s.enqueue(limited(i, "f", i, "flow:p/f"));
+        }
+        assert_eq!(pending(&s), vec![("f".to_string(), 1)]);
+        // A resource shared by two modules: the two runs first in line.
+        let s = sup_with(json!({"max_engines": 1, "warm_engines": 8}));
+        s.set_total("db", 2.0);
+        for (i, m) in ["a", "b", "a", "b", "a"].iter().enumerate() {
+            s.enqueue(limited(i as i64 + 1, m, i as i64, "db"));
+        }
+        assert_eq!(
+            pending(&s),
+            vec![("a".to_string(), 1), ("b".to_string(), 1)]
+        );
+        // In use already: nothing more fits.
+        let s = sup_with(json!({"max_engines": 1, "warm_engines": 8}));
+        s.set_total("db", 1.0);
+        s.try_acquire(99, &[("db".into(), 1.0)]).unwrap();
+        s.enqueue(limited(1, "a", 1, "db"));
+        assert!(pending(&s).is_empty(), "a blocked run creates no demand");
+        // Runs without needs are counted as before.
+        let s = sup_with(json!({"max_engines": 1, "warm_engines": 8}));
+        for i in 1..=4 {
+            s.enqueue(queued(i, "etl", i));
+        }
+        assert_eq!(pending(&s), vec![("etl".to_string(), 4)]);
     }
 
     #[test]
