@@ -4544,6 +4544,7 @@ mod lifecycle_tests {
     }
 
     /// Sweep until nothing is retiring, or give up after `limit`.
+    #[cfg(unix)]
     fn sweep_until_reaped(s: &Supervisor, limit: Duration) {
         let end = Instant::now() + limit;
         while s.retiring_count() > 0 && Instant::now() < end {
