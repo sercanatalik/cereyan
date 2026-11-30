@@ -50,6 +50,7 @@ pub const BUILTIN_PATHS: &[&str] = &[
     "/api/health",
     "/api/server",
     "/api/queue",
+    "/api/engines",
     "/api/workers",
     "/api/results/{key}",
     "/api/workers/register",

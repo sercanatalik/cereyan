@@ -294,6 +294,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/engines": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Every engine, unreaped engine processes, and the pool counters. */
+        get: operations["list_engines"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/events": {
         parameters: {
             query?: never;
@@ -1895,6 +1912,53 @@ export interface components {
             /** Format: int64 */
             run_id?: number | null;
         };
+        /**
+         * @description One engine with everything the server knows about it: `GET /api/engines`,
+         *     the `engines` of `GET /api/server` and the MCP `server_health` tool.
+         */
+        EngineInfo: {
+            /** @description Started by an earlier server, or not started by this one. */
+            adopted: boolean;
+            /** Format: int64 */
+            current_run?: number | null;
+            exit_reason?: null | components["schemas"]["ExitReason"];
+            exit_requested: boolean;
+            /** @description `server`, or the worker's name. */
+            host: string;
+            id: string;
+            /**
+             * Format: int64
+             * @description Seconds since it became idle, when it has no run.
+             */
+            idle_secs?: number | null;
+            isolated: boolean;
+            module: string;
+            /** Format: int32 */
+            nice: number;
+            /** Format: int32 */
+            pid?: number | null;
+            /** @description Whether it has asked for work since it started. */
+            polled: boolean;
+            /** Format: int32 */
+            runs_done: number;
+            /** @description Its processor slot on that host, from 1. */
+            slot: number;
+            source_dir: string;
+            /**
+             * @description `starting`, `idle`, `running`, `draining`, or `exiting` (idle and told
+             *     to exit, not yet gone).
+             */
+            status: string;
+            /** Format: int64 */
+            uptime_secs: number;
+        };
+        /** @description `GET /api/engines`. */
+        EnginesReport: {
+            counters: components["schemas"]["PoolCountersInfo"];
+            engines: components["schemas"]["EngineInfo"][];
+            /** @description Best effort: an entry being reaped at this instant can be missing. */
+            retiring: components["schemas"]["RetiringInfo"][];
+        };
         /** @description One of the worker's engines and the run it is executing. */
         EngineStats: {
             engine_id: string;
@@ -2404,6 +2468,19 @@ export interface components {
             approvals?: string;
             once?: string[];
         };
+        /** @description The pool counters since the server started. */
+        PoolCountersInfo: {
+            /** @description Exits by reason; every reason is present. */
+            exited: Record<string, never>;
+            /** Format: int64 */
+            killed: number;
+            /** Format: int64 */
+            reaped: number;
+            /** Format: int64 */
+            spawn_failed: number;
+            /** Format: int64 */
+            spawned: number;
+        };
         PrefilterBody: {
             skip: string[];
         };
@@ -2554,6 +2631,15 @@ export interface components {
         ResumeBody: {
             /** @description The answer handed to `wait_for_input` on the resumed attempt (any JSON). */
             input: unknown;
+        };
+        /** @description An engine process that left the pool and is not reaped yet. */
+        RetiringInfo: {
+            /**
+             * Format: int64
+             * @description Seconds since it left the pool.
+             */
+            age_secs: number;
+            id: string;
         };
         RetryBody: {
             /**
@@ -3076,7 +3162,7 @@ export interface components {
             auth: boolean;
             /** @description URL path every TCP route is served under; empty at the root. */
             base_path: string;
-            engines: unknown[];
+            engines: components["schemas"]["EngineInfo"][];
             /** @description Bound beyond loopback with no token required. */
             exposed: boolean;
             /** @description What this host can run beyond flows: `pydantic_ai` is the extra's version, or null. */
@@ -4240,6 +4326,25 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["WorkResponse"];
+                };
+            };
+        };
+    };
+    list_engines: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EnginesReport"];
                 };
             };
         };

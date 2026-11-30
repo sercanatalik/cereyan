@@ -6,6 +6,7 @@ pub mod backfills;
 pub mod counts;
 pub mod database;
 pub mod engine;
+pub mod engines;
 pub mod environment;
 pub mod error;
 pub mod flows;
@@ -49,7 +50,7 @@ pub struct ServerInfo {
     /// UI title in effect: `[ui] title` from cereyan.toml, or `cereyan`.
     pub title: String,
     pub served_dir: Option<String>,
-    pub engines: Vec<serde_json::Value>,
+    pub engines: Vec<crate::supervisor::EngineInfo>,
     pub queued: usize,
     pub stream_seq: u64,
     /// Whether a token is required.
@@ -178,6 +179,7 @@ async fn server_info(State(state): State<Arc<AppState>>) -> Json<ServerInfo> {
         backfills::cancel_backfill,
         settings::get_settings,
         queue::get_queue,
+        engines::list_engines,
         workers::register,
         workers::heartbeat,
         workers::list,
@@ -280,6 +282,10 @@ async fn server_info(State(state): State<Arc<AppState>>) -> Json<ServerInfo> {
         crate::index::Counts,
         engine::WorkRequest,
         engine::WorkResponse,
+        crate::supervisor::EngineInfo,
+        crate::supervisor::RetiringInfo,
+        crate::supervisor::PoolCountersInfo,
+        crate::supervisor::EnginesReport,
         engine::ReportRequest,
         engine::ReportResponse,
         engine::HeartbeatRequest,
@@ -385,6 +391,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/health", get(health))
         .route("/api/server", get(server_info))
         .route("/api/queue", get(queue::get_queue))
+        .route("/api/engines", get(engines::list_engines))
         .route("/api/workers", get(workers::list))
         .route("/api/results/{key}", get(results::get).put(results::put))
         .route("/api/workers/register", post(workers::register))

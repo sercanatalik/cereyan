@@ -95,9 +95,11 @@ When the server starts after downtime, each schedule's `catchup` policy decides 
 
 `start_deadline`, in seconds, skips a run that has not started that long after it was due, with reason `missed_start_deadline`: useful for a poll whose value is gone once the next one is due. It can also be set on the flow for every run, including ones started by hand; the schedule's value wins. Both are set in Python (`Cron("0 * * * *", jitter=300, start_deadline=900)`), in the schedule editor, through the API, and by an agent.
 
+A deadline also bounds the backlog when runs cannot start for a while with the server up, for example while every engine is busy. Catch-up applies only to fires missed while the server was down; without a deadline, every fire in between is created, becomes `Late` 15 seconds after it is due, and waits in line, so a minute schedule leaves 60 runs an hour to work through once engines are free. With `start_deadline` set to about one interval, each of those runs is skipped instead. `cereyan runs ls --late` lists the runs that are late now, `cereyan runs cancel --late` cancels them (`--flow` and `--project` narrow it, `--dry-run` counts first), and `cereyan_runs_late` on `/api/metrics` tracks how many there are.
+
 ## Parameters and names
 
-A scheduled run gets the flow's default parameter values, and the schedule editor can set overrides. Use `run_name` templates over parameters, or the default scheduled name `flow-YYYYMMDDTHHMMSS`, to tell runs apart.
+A scheduled run gets the flow's default parameter values, and the schedule editor can set overrides. Use `run_name` templates over parameters, or the default scheduled name `flow-YYYYMMDDTHHMMSS`, to tell runs apart. The time in the default name is the fire time in UTC, whatever the schedule's `timezone`, and equals the run's `scheduled_time`: a `Cron("24 9 * * *", timezone="Europe/Paris")` run on a winter day is named `flow-20261201T082400`. Jitter does not change the name.
 
 ## Pausing everything
 

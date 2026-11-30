@@ -164,10 +164,84 @@ fn bench_take_work_own_module(c: &mut Criterion) {
     });
 }
 
+/// The same poll path while another thread builds the engine report: the
+/// supervisor-lock part of `/api/engines` and `/api/metrics`. Nonstop is the
+/// worst case; every 1 ms is still far beyond any real scrape interval.
+/// Compare both with the bench above.
+fn bench_take_work_while_scraped(c: &mut Criterion) {
+    take_work_while_scraped(
+        c,
+        None,
+        "take_work 10k queued, own module, 5k blocked, scraped nonstop",
+    );
+    take_work_while_scraped(
+        c,
+        Some(std::time::Duration::from_millis(1)),
+        "take_work 10k queued, own module, 5k blocked, scraped every 1 ms",
+    );
+}
+
+/// `pause`: between reports; `None` scrapes without pause.
+fn take_work_while_scraped(c: &mut Criterion, pause: Option<std::time::Duration>, name: &str) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let config: ServeConfig = serde_json::from_value(serde_json::json!({
+        "home": std::env::temp_dir(),
+        "max_engines": 4,
+    }))
+    .unwrap();
+    let sup = Arc::new(Supervisor::new(&config));
+    sup.set_total("backfill:1", 0.0);
+    let run = |i: i64, blocked: bool| QueuedRun {
+        run_id: i,
+        key: key("etl"),
+        priority: 0,
+        order: i,
+        needs: if blocked {
+            vec![("backfill:1".into(), 1.0)]
+        } else {
+            Vec::new()
+        },
+        not_before: None,
+        flow_id: 1,
+        remote_ok: true,
+        prefer_worker: None,
+        prefer_until: 0,
+    };
+    sup.enqueue_many((0..10_000i64).map(|i| run(i, i < 5_000)).collect());
+    let stop = Arc::new(AtomicBool::new(false));
+    let scraper = {
+        let (sup, stop) = (sup.clone(), stop.clone());
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                std::hint::black_box(sup.engines_report());
+                if let Some(p) = pause {
+                    std::thread::sleep(p);
+                }
+            }
+        })
+    };
+    let k = key("etl");
+    let mut next = 10_000i64;
+    c.bench_function(name, |b| {
+        b.iter(|| {
+            if let WorkDecision::Run(id) = sup.take_work("bench", 1, &k, "") {
+                sup.run_finished(id);
+                sup.enqueue(run(next, false));
+                next += 1;
+            }
+        })
+    });
+    stop.store(true, Ordering::Relaxed);
+    scraper.join().unwrap();
+}
+
 criterion_group!(
     benches,
     bench_take_work,
     bench_remote_take_work,
-    bench_take_work_own_module
+    bench_take_work_own_module,
+    bench_take_work_while_scraped
 );
 criterion_main!(benches);

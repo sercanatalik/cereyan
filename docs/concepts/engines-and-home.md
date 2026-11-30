@@ -62,6 +62,29 @@ The Queue page shows the pool as **processors**: add or remove them there, or wi
 
 The Settings page lists the engines with their PID, module, runs done, and current run.
 
+## Watching the pool
+
+`GET /api/engines`, and `cereyan engines ls` in a terminal, list every engine with its status (`starting`, `idle`, `running`, `draining`, or `exiting` once told to make room), host and slot, runs done, current run, how long it has been idle, and the reason it was told to exit. They also list engine processes that have left the pool and are not reaped yet, which should only ever be momentary, and counters since the server started: engines started, failed starts, exits by reason, and processes reaped and killed. The same engine fields appear in `GET /api/server` and the MCP `server_health` tool.
+
+`GET /api/metrics` exposes these for Prometheus: `cereyan_engine_spawns_total`, `cereyan_engine_spawn_failures_total`, `cereyan_engine_exits_total{reason}`, `cereyan_engines_reaped_total`, `cereyan_engines_killed_total`, `cereyan_engines_retiring`, `cereyan_engines_resident_bytes` (the engines' resident memory, on Linux and macOS), and for late runs `cereyan_runs_late` and `cereyan_runs_late_oldest_seconds`. Each is read from counters or memory the server already keeps, never the database, so scraping does not slow dispatch. Two alerts catch the failures these were added for:
+
+```yaml
+groups:
+  - name: cereyan
+    rules:
+      # Engines are started and discarded instead of running: the pool is smaller
+      # than the modules with work. Raise max_engines.
+      - alert: CereyanEngineChurn
+        expr: rate(cereyan_engine_exits_total{reason=~"evicted|yielded"}[5m]) > 0.2
+        for: 10m
+      # Runs are not starting: engines are busy, blocked or cannot be started.
+      - alert: CereyanLateRunBacklog
+        expr: cereyan_runs_late_oldest_seconds > 900
+        for: 5m
+```
+
+When the served flows have more modules than `max_engines`, `cereyan serve` prints a warning at startup naming both numbers, and `cereyan check` reports it from `[server] max_engines` in `cereyan.toml`.
+
 ## Workers on other machines
 
 `cereyan worker --host URL` on another machine adds that machine's processors to the same queue. The worker imports its own checkout of the project, registers the flows it can run with a fingerprint of each module, and starts engines when the server asks. Those engines take runs over the same protocol as the server's own: a run goes to a worker only when the server's processors are full, the flow does not say `runs_on="server"`, and the worker's code for the module matches the server's. Results, checkpoints and secrets stay on the server; the worker's engines never open a store of their own. The **Queue › Workers** tab lists every worker with its status, host, processors, and the runs it executed. See [Run across machines](../guides/run-across-machines.md).

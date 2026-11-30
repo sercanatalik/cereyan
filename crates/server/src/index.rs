@@ -312,6 +312,22 @@ impl ActiveIndex {
             .collect()
     }
 
+    /// How many active runs are `Late`, and when the longest-waiting of them
+    /// became late (microseconds). One walk under the read lock, no clones:
+    /// for the metrics scrape, never the store.
+    pub fn late_summary(&self) -> (usize, Option<i64>) {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let mut count = 0;
+        let mut oldest: Option<i64> = None;
+        for r in inner.active.values() {
+            if r.state.state_type == StateType::Scheduled && r.state.name == "Late" {
+                count += 1;
+                oldest = Some(oldest.map_or(r.state.timestamp, |o| o.min(r.state.timestamp)));
+            }
+        }
+        (count, oldest)
+    }
+
     /// Active runs in one of `types`. Filters under the read lock and clones
     /// only the matches, for periodic sweeps that look at a few states of a
     /// set that may hold a large backlog of Scheduled runs.
@@ -566,6 +582,31 @@ mod tests {
             isolated: false,
             nice: 0,
         }
+    }
+
+    #[test]
+    fn late_runs_are_counted_with_the_oldest() {
+        let ix = ActiveIndex::new();
+        assert_eq!(ix.late_summary(), (0, None), "none yet");
+        let late = |at: i64| {
+            let mut st = State::named(cereyan_core::StateName::Late);
+            st.timestamp = at;
+            st
+        };
+        ix.insert_run(&run_in(1, 1, late(5_000_000)), test_key(), false);
+        ix.insert_run(&run_in(2, 1, late(2_000_000)), test_key(), false);
+        // Scheduled but not late, and running: not counted.
+        ix.insert_run(
+            &run_in(3, 1, State::new(StateType::Scheduled)),
+            test_key(),
+            false,
+        );
+        ix.insert_run(
+            &run_in(4, 1, State::new(StateType::Running)),
+            test_key(),
+            false,
+        );
+        assert_eq!(ix.late_summary(), (2, Some(2_000_000)));
     }
 
     /// The waiter set must always agree with a scan of the active set.

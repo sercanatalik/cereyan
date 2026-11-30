@@ -5,7 +5,7 @@
 The `cereyan` command. Every subcommand accepts the global options first, for example `cereyan --home /tmp/h run pipeline.py:etl`.
 
 ```text
-cereyan [-h] [--home HOME] [--token CLIENT_TOKEN] {run,serve,worker,check,backup,backfill,retry,pause,resume,mcp,runs} ...
+cereyan [-h] [--home HOME] [--token CLIENT_TOKEN] {run,serve,worker,check,backup,backfill,retry,pause,resume,mcp,runs,engines} ...
 ```
 
 ## Global options
@@ -188,13 +188,13 @@ cereyan mcp [-h] [--url URL] [--socket SOCKET]
 ## `cereyan runs`
 
 ```text
-cereyan runs [-h] {ls,compare} ...
+cereyan runs [-h] {ls,cancel,compare} ...
 ```
 
 ### `cereyan runs ls`
 
 ```text
-cereyan runs ls [-h] [--flow FLOW] [--project PROJECT] [--group GROUP] [--state STATE] [--limit LIMIT] [--json]
+cereyan runs ls [-h] [--flow FLOW] [--project PROJECT] [--group GROUP] [--state STATE | --late] [--limit LIMIT] [--json]
 ```
 
 | Option | Meaning |
@@ -203,8 +203,27 @@ cereyan runs ls [-h] [--flow FLOW] [--project PROJECT] [--group GROUP] [--state 
 | `--project` `PROJECT` | only runs of flows in this project. |
 | `--group` `GROUP` | only runs of flows in this group, declared or defaulted to the project. |
 | `--state` `STATE` | state type, e.g. Failed. |
+| `--late` | only runs past their due time that have not started. |
 | `--limit` `LIMIT` | number of runs to show. Default `20`. |
 | `--json` | print the runs as JSON. |
+
+### `cereyan runs cancel`
+
+```text
+cereyan runs cancel [-h] [--late] [--flow FLOW] [--project PROJECT] [--dry-run] [--json] [ID_OR_NAME ...]
+```
+
+| Argument | Meaning |
+|---|---|
+| `runs` (optional) | run ids or exact run names. |
+
+| Option | Meaning |
+|---|---|
+| `--late` | cancel every run past its due time that has not started. |
+| `--flow` `FLOW` | with --late: only runs of this flow name. |
+| `--project` `PROJECT` | with --late: only runs of flows in this project. |
+| `--dry-run` | with --late: count the runs, cancel nothing. |
+| `--json` | print the outcome as JSON. |
 
 ### `cereyan runs compare`
 
@@ -220,6 +239,22 @@ cereyan runs compare [-h] [--json] baseline other
 | Option | Meaning |
 |---|---|
 | `--json` | print the comparison as JSON. |
+
+## `cereyan engines`
+
+```text
+cereyan engines [-h] {ls} ...
+```
+
+### `cereyan engines ls`
+
+```text
+cereyan engines ls [-h] [--json]
+```
+
+| Option | Meaning |
+|---|---|
+| `--json` | print the GET /api/engines body. |
 
 ## Exit codes
 

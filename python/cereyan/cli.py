@@ -127,15 +127,31 @@ def build_parser() -> argparse.ArgumentParser:
     ls.add_argument("--flow", help="only runs of this flow name")
     ls.add_argument("--project", help="only runs of flows in this project")
     ls.add_argument("--group", help="only runs of flows in this group, declared or defaulted to the project")
-    ls.add_argument("--state", help="state type, e.g. Failed")
+    which = ls.add_mutually_exclusive_group()
+    which.add_argument("--state", help="state type, e.g. Failed")
+    which.add_argument("--late", action="store_true", help="only runs past their due time that have not started")
     ls.add_argument("--limit", type=int, default=20, help="number of runs to show")
     ls.add_argument("--json", action="store_true", help="print the runs as JSON")
     ls.set_defaults(func=cmd_runs_ls)
+    cancel = runs_sub.add_parser("cancel", help="cancel runs by id or name, or every late run (requires a running server)")
+    cancel.add_argument("runs", nargs="*", metavar="ID_OR_NAME", help="run ids or exact run names")
+    cancel.add_argument("--late", action="store_true", help="cancel every run past its due time that has not started")
+    cancel.add_argument("--flow", help="with --late: only runs of this flow name")
+    cancel.add_argument("--project", help="with --late: only runs of flows in this project")
+    cancel.add_argument("--dry-run", action="store_true", help="with --late: count the runs, cancel nothing")
+    cancel.add_argument("--json", action="store_true", help="print the outcome as JSON")
+    cancel.set_defaults(func=cmd_runs_cancel)
     compare = runs_sub.add_parser("compare", help="what changed between two runs (requires a running server)")
     compare.add_argument("baseline", type=int, help="run id of the baseline, usually the last good run")
     compare.add_argument("other", type=int, help="run id of the run in question")
     compare.add_argument("--json", action="store_true", help="print the comparison as JSON")
     compare.set_defaults(func=cmd_runs_compare)
+
+    engines = sub.add_parser("engines", help="inspect the server's engine pool")
+    engines_sub = engines.add_subparsers(dest="engines_command", required=True)
+    engines_ls = engines_sub.add_parser("ls", help="list engines and engine processes not reaped yet (requires a running server)")
+    engines_ls.add_argument("--json", action="store_true", help="print the GET /api/engines body")
+    engines_ls.set_defaults(func=cmd_engines_ls)
     return parser
 
 
@@ -636,6 +652,8 @@ def cmd_runs_ls(args) -> int:
         filt["group"] = args.group
     if args.state:
         filt["state_type"] = args.state
+    if args.late:
+        filt["state_name"] = "Late"
     server = client_module.find_server(engine.resolved_home())
     if server is not None:
         page = server.runs(**filt)
@@ -654,16 +672,151 @@ def cmd_runs_ls(args) -> int:
             r["name"],
             f"{r['project']}/{r['flow_name']}",
             r["state"]["name"],
-            _fmt_time(r.get("start_time") or r.get("created_at")),
+            # A run that has not started shows when it is due, so overdue and
+            # upcoming runs are told apart.
+            _fmt_time(r.get("start_time") or r.get("scheduled_time") or r.get("created_at")),
             _fmt_duration(r.get("total_run_time")),
         )
         for r in items
     ]
-    headers = ("NAME", "FLOW", "STATE", "START", "DURATION")
+    headers = ("NAME", "FLOW", "STATE", "START/DUE", "DURATION")
     widths = [max(len(h), *(len(row[i]) for row in rows)) for i, h in enumerate(headers)]
     print("  ".join(h.ljust(widths[i]) for i, h in enumerate(headers)))
     for row in rows:
         print("  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)))
+    return EXIT_OK
+
+
+# Run states that cannot be cancelled any more.
+_TERMINAL = {"Completed", "Failed", "Cancelled", "Crashed"}
+
+
+def _server_or_none(command: str):
+    from . import client as client_module
+
+    server = client_module.find_server(engine.resolved_home())
+    if server is None:
+        print(f"error: {command} needs a running server (start `cereyan serve`)", file=sys.stderr)
+    return server
+
+
+def _resolve_run(server, ref: str) -> tuple[int | None, str | None]:
+    """A run id for ``ref`` (an id, or an exact run name), or the reason there is none."""
+    if ref.isdigit():
+        return int(ref), None
+    # The server's name filter matches substrings; keep exact matches only.
+    page = server.runs(name=ref, limit=50)
+    exact = [r["id"] for r in page["items"] if r["name"] == ref]
+    if not exact:
+        return None, "no run has this name"
+    if len(exact) > 1:
+        return None, f"{len(exact)} runs have this name; use an id"
+    return exact[0], None
+
+
+def cmd_runs_cancel(args) -> int:
+    from . import client as client_module
+
+    if args.late and args.runs:
+        print("error: pass run ids or names, or --late, not both", file=sys.stderr)
+        return EXIT_SCHEDULING
+    if not args.late and not args.runs:
+        print("error: pass run ids or names, or --late", file=sys.stderr)
+        return EXIT_SCHEDULING
+    if not args.late and (args.flow or args.project or args.dry_run):
+        print("error: --flow, --project and --dry-run go with --late", file=sys.stderr)
+        return EXIT_SCHEDULING
+    server = _server_or_none("runs cancel")
+    if server is None:
+        return EXIT_SCHEDULING
+    if args.late:
+        return _cancel_late(server, args)
+    outcomes = []
+    for ref in args.runs:
+        run_id, problem = _resolve_run(server, ref)
+        outcome = {"run": ref, "id": run_id, "cancelled": False}
+        if problem is None:
+            try:
+                state = server.get_run(run_id)["state"]
+                if state["type"] in _TERMINAL:
+                    problem = f"already {state['name']}"
+                else:
+                    server.cancel(run_id)
+                    outcome["cancelled"] = True
+            except client_module.ApiError as exc:
+                problem = "not found" if exc.status == 404 else str(exc)
+        if problem:
+            outcome["error"] = problem
+        outcomes.append(outcome)
+    if args.json:
+        print(json.dumps(outcomes, indent=2))
+    else:
+        for o in outcomes:
+            label = o["run"] if o["id"] is None or str(o["id"]) == o["run"] else f"{o['run']} (#{o['id']})"
+            print(f"{label}: {'cancelled' if o['cancelled'] else 'not cancelled: ' + o['error']}")
+    return EXIT_OK if all(o["cancelled"] for o in outcomes) else EXIT_FAILED
+
+
+# The bulk endpoint matches at most this many runs per call.
+_BULK_CAP = 10_000
+
+
+def _cancel_late(server, args) -> int:
+    filt: dict[str, Any] = {"state_name": "Late"}
+    if args.flow:
+        filt["flow"] = args.flow
+    if args.project:
+        filt["project"] = args.project
+    total = 0
+    while True:
+        result = server.bulk_runs(filt, "cancel", dry_run=args.dry_run)
+        total += result["matched"] if args.dry_run else result["affected"]
+        # A capped match leaves more behind; a dry run cannot see past the cap.
+        if args.dry_run or result["matched"] < _BULK_CAP or result["affected"] == 0:
+            break
+    capped = args.dry_run and total >= _BULK_CAP
+    if args.json:
+        print(json.dumps({"dry_run": args.dry_run, "runs": total, "at_least": capped}))
+    elif args.dry_run:
+        print(f"{'at least ' if capped else ''}{total} late run(s) would be cancelled")
+    else:
+        print(f"cancelled {total} late run(s)")
+    return EXIT_OK
+
+
+def cmd_engines_ls(args) -> int:
+    server = _server_or_none("engines ls")
+    if server is None:
+        return EXIT_SCHEDULING
+    report = server.engines()
+    if args.json:
+        print(json.dumps(report, indent=2))
+        return EXIT_OK
+    engines = report["engines"]
+    if not engines:
+        print("no engines")
+    else:
+        rows = [
+            (
+                e["id"],
+                e["module"] if e["host"] == "server" else f"{e['module']} @ {e['host']}",
+                e["status"] + (f" ({e['exit_reason']})" if e.get("exit_reason") else ""),
+                str(e["pid"] or "-"),
+                str(e["runs_done"]),
+                str(e["current_run"] or "-"),
+                _fmt_duration(e["uptime_secs"] * 1_000_000),
+            )
+            for e in engines
+        ]
+        headers = ("ID", "MODULE", "STATUS", "PID", "RUNS", "RUN", "AGE")
+        widths = [max(len(h), *(len(row[i]) for row in rows)) for i, h in enumerate(headers)]
+        print("  ".join(h.ljust(widths[i]) for i, h in enumerate(headers)))
+        for row in rows:
+            print("  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)))
+    if report["retiring"]:
+        print("\nnot reaped yet:")
+        for r in report["retiring"]:
+            print(f"  {r['id']}  left {r['age_secs']}s ago")
     return EXIT_OK
 
 

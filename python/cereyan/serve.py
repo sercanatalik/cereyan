@@ -508,6 +508,12 @@ def choose_authenticator(authenticators: list, enabled: bool, failed_modules: li
     return authenticators[0]
 
 
+def engine_module_count(flows) -> int:
+    """Distinct modules among ``flows`` that keep a warm engine: an isolated
+    flow starts a fresh engine for every run, so it is left out."""
+    return len({(f.source_dir, f.module) for f in flows if not f.isolated})
+
+
 def serve(directory: str | None = None, *, host: str | None = None, port: int | None = None,
           max_engines: int | None = None, engine_max_runs: int | None = None, open_browser: bool | None = None,
           discover: bool = True, quiet: bool = False, ready=None, crash_retries: int | None = None,
@@ -640,6 +646,8 @@ def serve(directory: str | None = None, *, host: str | None = None, port: int | 
         "python": sys.executable,
         "max_engines": int(engines),
         "engine_max_runs": int(engine_runs),
+        # Each module needs its own engine; the server warns when the pool is smaller.
+        "module_count": engine_module_count(flows),
         "cancel_grace_secs": int(settings.get("cancel_grace_secs", 10)),
         "custom_routes": dispatcher.specs(),
         "live_flows": live_ids,

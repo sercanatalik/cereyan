@@ -128,6 +128,8 @@ def reprocess_history() -> None:
 
 `max_engines` in `[server]` or `--max-engines` caps engine processes, and therefore runs executing at once, machine-wide. The default is 1 and the most is the CPU count; the Queue page changes it while the server runs.
 
+Each flow module needs an engine of its own, so a pool smaller than the number of modules with work means engines are stopped and started to make room for each other. `cereyan serve` warns about this at startup and `cereyan check` reports it; `cereyan engines ls` and the metrics in [Engines and the home directory](../concepts/engines-and-home.md#watching-the-pool) show what the pool is doing.
+
 ## Stop a failing flow
 
 ```python
@@ -143,5 +145,7 @@ Three failures within an hour pause the flow's schedules for a day, with `flow.d
 ## Check what is waiting
 
 The Runs page filter `AwaitingResource`, the run's Details tab (which names the resource), and `GET /api/counts` show what is blocked. The Settings page shows each resource's total and in-use count.
+
+Runs that could start but have waited past their due time are `Late`. `cereyan runs ls --late` lists them and `cereyan runs cancel --late --dry-run` counts them; without `--dry-run` it cancels them. To keep them from piling up in the first place, give the schedule a `start_deadline` (see [Jitter and start deadlines](../concepts/schedules.md#jitter-and-start-deadlines)).
 
 Related: [Resources and concurrency](../concepts/resources-and-concurrency.md), [Schedule a flow](schedule-a-flow.md).

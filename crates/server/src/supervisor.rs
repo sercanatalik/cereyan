@@ -206,6 +206,19 @@ pub fn debug_enabled() -> bool {
     })
 }
 
+/// The startup warning when the served modules need more engines than the
+/// pool holds: each module needs its own engine, so some are stopped and
+/// started to make room for others.
+pub fn sizing_warning(modules: usize, max_engines: usize) -> Option<String> {
+    (modules > max_engines).then(|| {
+        format!(
+            "cereyan: {modules} flow modules share {max_engines} engine(s) (max_engines); engines will be \
+             stopped and started to make room for each other. Raise max_engines to at least {modules}, or \
+             see https://sercanatalik.github.io/cereyan/concepts/engines-and-home/#processors-and-the-queue"
+        )
+    })
+}
+
 /// How long an engine that left the pool may take to exit before it is killed.
 pub const RETIRE_GRACE: Duration = Duration::from_secs(10);
 
@@ -436,6 +449,66 @@ pub struct EngineView {
     pub run_id: Option<i64>,
     /// Seconds in the current run, or since the engine started when it has none.
     pub since_secs: u64,
+}
+
+/// One engine with everything the server knows about it: `GET /api/engines`,
+/// the `engines` of `GET /api/server` and the MCP `server_health` tool.
+#[derive(Clone, Debug, Serialize, utoipa::ToSchema)]
+pub struct EngineInfo {
+    pub id: String,
+    pub pid: Option<u32>,
+    pub module: String,
+    pub source_dir: String,
+    pub isolated: bool,
+    pub nice: u8,
+    pub runs_done: u32,
+    pub current_run: Option<i64>,
+    /// Started by an earlier server, or not started by this one.
+    pub adopted: bool,
+    pub exit_requested: bool,
+    pub uptime_secs: u64,
+    /// `starting`, `idle`, `running`, `draining`, or `exiting` (idle and told
+    /// to exit, not yet gone).
+    pub status: &'static str,
+    /// Whether it has asked for work since it started.
+    pub polled: bool,
+    /// `server`, or the worker's name.
+    pub host: String,
+    /// Its processor slot on that host, from 1.
+    pub slot: usize,
+    /// Seconds since it became idle, when it has no run.
+    pub idle_secs: Option<u64>,
+    /// Why it was told to exit, when it was.
+    pub exit_reason: Option<ExitReason>,
+}
+
+/// An engine process that left the pool and is not reaped yet.
+#[derive(Clone, Debug, Serialize, utoipa::ToSchema)]
+pub struct RetiringInfo {
+    pub id: String,
+    /// Seconds since it left the pool.
+    pub age_secs: u64,
+}
+
+/// The pool counters since the server started.
+#[derive(Clone, Debug, Serialize, utoipa::ToSchema)]
+pub struct PoolCountersInfo {
+    pub spawned: u64,
+    pub spawn_failed: u64,
+    /// Exits by reason; every reason is present.
+    #[schema(value_type = Object)]
+    pub exited: BTreeMap<&'static str, u64>,
+    pub reaped: u64,
+    pub killed: u64,
+}
+
+/// `GET /api/engines`.
+#[derive(Clone, Debug, Serialize, utoipa::ToSchema)]
+pub struct EnginesReport {
+    pub engines: Vec<EngineInfo>,
+    /// Best effort: an entry being reaped at this instant can be missing.
+    pub retiring: Vec<RetiringInfo>,
+    pub counters: PoolCountersInfo,
 }
 
 /// One queued run that is due, in dispatch order.
@@ -773,6 +846,18 @@ impl Inner {
             .len()
     }
 
+    /// `server`, or the worker's name.
+    fn host_name(&self, location: Location) -> String {
+        match location {
+            Location::Local => "server".to_string(),
+            Location::Worker(w) => self
+                .workers
+                .get(&w)
+                .map(|slot| slot.name.clone())
+                .unwrap_or_else(|| format!("worker {w}")),
+        }
+    }
+
     /// The local engine to evict for a run of `key`: idle, not already exiting,
     /// past its first run, of another module, idle the longest.
     fn eviction_victim(&self, key: &EngineKey) -> Option<String> {
@@ -1009,6 +1094,11 @@ impl Supervisor {
                 "cereyan: max_engines {} is above this machine's {cpu_cap} CPUs; using {cpu_cap}",
                 config.max_engines
             );
+        }
+        if let Some(warning) =
+            sizing_warning(config.module_count, config.max_engines.clamp(1, cpu_cap))
+        {
+            eprintln!("{warning}");
         }
         Supervisor {
             inner: Mutex::new(Inner::default()),
@@ -2372,14 +2462,7 @@ impl Supervisor {
             .values()
             .filter(|e| !e.exit_requested || e.current_run.is_some())
             .map(|e| EngineView {
-                host: match e.location {
-                    Location::Local => "server".to_string(),
-                    Location::Worker(w) => inner
-                        .workers
-                        .get(&w)
-                        .map(|slot| slot.name.clone())
-                        .unwrap_or_else(|| format!("worker {w}")),
-                },
+                host: inner.host_name(e.location),
                 slot: e.slot,
                 id: e.id.clone(),
                 status: e.status(),
@@ -2474,20 +2557,82 @@ impl Supervisor {
             .count()
     }
 
-    pub fn engines_snapshot(&self) -> Vec<serde_json::Value> {
+    pub fn engines_snapshot(&self) -> Vec<EngineInfo> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner
+        Self::engine_infos(&inner)
+    }
+
+    /// Every engine as [`EngineInfo`]. The caller holds `inner`.
+    fn engine_infos(inner: &Inner) -> Vec<EngineInfo> {
+        let mut out: Vec<EngineInfo> = inner
             .engines
             .values()
-            .map(|e| {
-                json!({
-                    "id": e.id, "pid": e.pid, "module": e.key.module, "source_dir": e.key.source_dir,
-                    "isolated": e.key.isolated, "nice": e.key.nice, "runs_done": e.runs_done, "current_run": e.current_run,
-                    "adopted": e.adopted, "exit_requested": e.exit_requested,
-                    "uptime_secs": e.spawned_at.elapsed().as_secs(),
-                })
+            .map(|e| EngineInfo {
+                id: e.id.clone(),
+                pid: e.pid,
+                module: e.key.module.clone(),
+                source_dir: e.key.source_dir.clone(),
+                isolated: e.key.isolated,
+                nice: e.key.nice,
+                runs_done: e.runs_done,
+                current_run: e.current_run,
+                adopted: e.adopted,
+                exit_requested: e.exit_requested,
+                uptime_secs: e.spawned_at.elapsed().as_secs(),
+                status: if e.exit_requested && e.current_run.is_none() {
+                    "exiting"
+                } else {
+                    e.status()
+                },
+                polled: e.polled,
+                host: inner.host_name(e.location),
+                slot: e.slot,
+                idle_secs: e
+                    .current_run
+                    .is_none()
+                    .then(|| e.idle_since.elapsed().as_secs()),
+                exit_reason: e.exit_requested.then_some(e.exit_reason).flatten(),
             })
-            .collect()
+            .collect();
+        out.sort_by(|a, b| (&a.host, a.slot, &a.id).cmp(&(&b.host, b.slot, &b.id)));
+        out
+    }
+
+    /// The pool counters, read without any lock.
+    pub fn counters_info(&self) -> PoolCountersInfo {
+        let c = &self.counters;
+        PoolCountersInfo {
+            spawned: c.spawned.load(Ordering::Relaxed),
+            spawn_failed: c.spawn_failed.load(Ordering::Relaxed),
+            exited: ExitReason::ALL
+                .iter()
+                .map(|r| (r.as_str(), c.exited(*r)))
+                .collect(),
+            reaped: c.reaped.load(Ordering::Relaxed),
+            killed: c.killed.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Engines, unreaped processes and counters for `GET /api/engines`, from
+    /// one acquisition of `inner`.
+    pub fn engines_report(&self) -> EnginesReport {
+        let (engines, retiring) = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let retiring = inner
+                .retiring
+                .iter()
+                .map(|r| RetiringInfo {
+                    id: r.id.clone(),
+                    age_secs: r.since.elapsed().as_secs(),
+                })
+                .collect();
+            (Self::engine_infos(&inner), retiring)
+        };
+        EnginesReport {
+            engines,
+            retiring,
+            counters: self.counters_info(),
+        }
     }
 
     /// PIDs of engines with no run in progress, for the shutdown backstop. An engine that is
@@ -3732,7 +3877,7 @@ mod busy_count_tests {
             let from_snapshot = s
                 .engines_snapshot()
                 .iter()
-                .filter(|e| !e["current_run"].is_null())
+                .filter(|e| e.current_run.is_some())
                 .count();
             assert_eq!(
                 s.engines_busy_count(),
@@ -3798,9 +3943,10 @@ mod busy_count_tests {
     #[test]
     fn the_snapshot_still_reports_every_engine() {
         let s = sup_with_engines(&[("etl", true, false), ("ml", false, false)]);
-        let snap = s.engines_snapshot();
+        let snap = serde_json::to_value(s.engines_snapshot()).unwrap();
+        let snap = snap.as_array().unwrap();
         assert_eq!(snap.len(), 2);
-        for e in &snap {
+        for e in snap {
             for k in [
                 "id",
                 "pid",
@@ -3813,6 +3959,13 @@ mod busy_count_tests {
                 "adopted",
                 "exit_requested",
                 "uptime_secs",
+                // Added for `GET /api/engines`.
+                "status",
+                "polled",
+                "host",
+                "slot",
+                "idle_secs",
+                "exit_reason",
             ] {
                 assert!(e.get(k).is_some(), "the snapshot lost the key {k}");
             }
@@ -4457,6 +4610,15 @@ mod lifecycle_tests {
     }
 
     #[test]
+    fn more_modules_than_engines_is_warned_about() {
+        let w = sizing_warning(9, 4).expect("warned");
+        assert!(w.contains("9 flow modules share 4 engine(s)"), "{w}");
+        assert_eq!(sizing_warning(4, 4), None, "one engine each is enough");
+        assert_eq!(sizing_warning(2, 4), None);
+        assert_eq!(sizing_warning(0, 1), None, "unknown count");
+    }
+
+    #[test]
     fn exit_reasons_serialise_in_snake_case() {
         for r in ExitReason::ALL {
             assert_eq!(serde_json::to_value(r).unwrap(), json!(r.as_str()));
@@ -4652,5 +4814,119 @@ mod lifecycle_tests {
         s.spawn_backoff.failed();
         assert!(plan(&s).is_empty());
         assert!(evicted(&s).is_empty());
+    }
+}
+
+/// What `GET /api/engines` and the engine listings report.
+#[cfg(test)]
+mod observability_tests {
+    use super::*;
+
+    fn sup() -> Supervisor {
+        let config: ServeConfig =
+            serde_json::from_value(json!({"home": std::env::temp_dir(), "max_engines": 4}))
+                .unwrap();
+        Supervisor::new(&config)
+    }
+
+    fn engine(id: &str, module: &str) -> Engine {
+        let key = EngineKey {
+            source_dir: "/nonexistent".into(),
+            module: module.into(),
+            isolated: false,
+            nice: 0,
+        };
+        Engine::new(id.into(), key, None, None, false)
+    }
+
+    fn status_of(s: &Supervisor, id: &str) -> EngineInfo {
+        s.engines_snapshot()
+            .into_iter()
+            .find(|e| e.id == id)
+            .expect("listed")
+    }
+
+    #[test]
+    fn every_status_is_reported() {
+        let s = sup();
+        {
+            let mut inner = s.inner.lock().unwrap();
+            // Started, never asked for work.
+            inner
+                .engines
+                .insert("starting".into(), engine("starting", "a"));
+            let mut idle = engine("idle", "b");
+            idle.polled = true;
+            inner.engines.insert("idle".into(), idle);
+            let mut running = engine("running", "c");
+            running.polled = true;
+            running.current_run = Some(42);
+            inner.engines.insert("running".into(), running);
+            let mut draining = engine("draining", "d");
+            draining.polled = true;
+            draining.current_run = Some(43);
+            draining.drained_at = Some(Instant::now());
+            draining.request_exit(ExitReason::OverCapacity);
+            inner.engines.insert("draining".into(), draining);
+            let mut exiting = engine("exiting", "e");
+            exiting.polled = true;
+            exiting.runs_done = 1;
+            exiting.request_exit(ExitReason::Evicted);
+            inner.engines.insert("exiting".into(), exiting);
+        }
+        for (id, status) in [
+            ("starting", "starting"),
+            ("idle", "idle"),
+            ("running", "running"),
+            ("draining", "draining"),
+            ("exiting", "exiting"),
+        ] {
+            assert_eq!(status_of(&s, id).status, status, "{id}");
+        }
+        let running = status_of(&s, "running");
+        assert_eq!(running.current_run, Some(42));
+        assert_eq!(running.idle_secs, None, "busy engines have no idle time");
+        assert_eq!(running.host, "server");
+        assert_eq!(status_of(&s, "idle").idle_secs, Some(0));
+        assert_eq!(
+            status_of(&s, "exiting").exit_reason,
+            Some(ExitReason::Evicted)
+        );
+        assert_eq!(
+            status_of(&s, "draining").exit_reason,
+            Some(ExitReason::OverCapacity)
+        );
+        assert_eq!(status_of(&s, "idle").exit_reason, None);
+        assert!(!status_of(&s, "starting").polled);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_report_lists_unreaped_processes_and_counters() {
+        let s = sup();
+        let child = Command::new("sleep").arg("60").spawn().unwrap();
+        let mut e = engine("gone", "a");
+        e.pid = Some(child.id());
+        e.child = Some(child);
+        e.polled = true;
+        e.runs_done = u32::MAX;
+        s.inner.lock().unwrap().engines.insert("gone".into(), e);
+        let key = s.inner.lock().unwrap().engines["gone"].key.clone();
+        assert!(matches!(
+            s.take_work("gone", 1, &key, ""),
+            WorkDecision::Exit(ExitReason::MaxRuns)
+        ));
+        let report = s.engines_report();
+        assert!(report.engines.is_empty());
+        assert_eq!(report.retiring.len(), 1);
+        assert_eq!(report.retiring[0].id, "gone");
+        assert_eq!(report.counters.exited["max_runs"], 1);
+        assert_eq!(report.counters.exited.len(), ExitReason::ALL.len());
+        let body = serde_json::to_value(&report).unwrap();
+        assert_eq!(body["counters"]["exited"]["evicted"], 0);
+        // Clean up the sleeper.
+        let mut r = s.inner.lock().unwrap().retiring.pop().unwrap();
+        let _ = r.child.kill();
+        let _ = r.child.wait();
     }
 }

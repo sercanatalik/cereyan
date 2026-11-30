@@ -233,6 +233,89 @@ fn resource_lines(out: &mut String, rows: &[crate::supervisor::ResourceRow]) {
     }
 }
 
+/// The pool counters and gauges, and the late-run gauges. `resident` is the
+/// summed resident memory of local engines, `None` when it could not be read
+/// (the line is then left out); `late_oldest_secs` is how long the
+/// longest-waiting late run has been late.
+fn pool_lines(
+    out: &mut String,
+    report: &crate::supervisor::EnginesReport,
+    resident: Option<u64>,
+    late: usize,
+    late_oldest_secs: Option<u64>,
+) {
+    let c = &report.counters;
+    for (name, help, value) in [
+        (
+            "cereyan_engine_spawns_total",
+            "Engine processes started.",
+            c.spawned,
+        ),
+        (
+            "cereyan_engine_spawn_failures_total",
+            "Engine processes that could not be started.",
+            c.spawn_failed,
+        ),
+        (
+            "cereyan_engines_reaped_total",
+            "Retired engine processes whose exit status was collected.",
+            c.reaped,
+        ),
+        (
+            "cereyan_engines_killed_total",
+            "Retired engine processes killed after the grace period.",
+            c.killed,
+        ),
+    ] {
+        header(out, name, "counter", help);
+        line(out, name, &[], value);
+    }
+    header(
+        out,
+        "cereyan_engine_exits_total",
+        "counter",
+        "Engines told to exit, by reason.",
+    );
+    for (reason, n) in &c.exited {
+        line(out, "cereyan_engine_exits_total", &[("reason", reason)], n);
+    }
+    header(
+        out,
+        "cereyan_engines_retiring",
+        "gauge",
+        "Engine processes that left the pool and are not reaped yet.",
+    );
+    line(out, "cereyan_engines_retiring", &[], report.retiring.len());
+    if let Some(bytes) = resident {
+        header(
+            out,
+            "cereyan_engines_resident_bytes",
+            "gauge",
+            "Resident memory of the server's engine processes.",
+        );
+        line(out, "cereyan_engines_resident_bytes", &[], bytes);
+    }
+    header(
+        out,
+        "cereyan_runs_late",
+        "gauge",
+        "Runs past their due time that have not started.",
+    );
+    line(out, "cereyan_runs_late", &[], late);
+    header(
+        out,
+        "cereyan_runs_late_oldest_seconds",
+        "gauge",
+        "Seconds the longest-waiting late run has been late; 0 when none is.",
+    );
+    line(
+        out,
+        "cereyan_runs_late_oldest_seconds",
+        &[],
+        late_oldest_secs.unwrap_or(0),
+    );
+}
+
 pub fn render(state: &AppState) -> String {
     let mut out = String::with_capacity(4096);
     let counts = state.index.counts(None);
@@ -315,11 +398,10 @@ pub fn render(state: &AppState) -> String {
         &[],
         state.supervisor.queue_len(),
     );
-    let engines = state.supervisor.engines_snapshot();
-    let busy = engines
-        .iter()
-        .filter(|e| !e["current_run"].is_null())
-        .count();
+    // One lock for the engines, the retiring list and the pids to measure.
+    let report = state.supervisor.engines_report();
+    let engines = &report.engines;
+    let busy = engines.iter().filter(|e| e.current_run.is_some()).count();
     header(
         &mut out,
         "cereyan_engines",
@@ -344,6 +426,22 @@ pub fn render(state: &AppState) -> String {
         "cereyan_engines_max",
         &[],
         state.supervisor.max_engines(),
+    );
+    // Memory is read with the supervisor lock released: one /proc read or
+    // syscall per local engine.
+    let resident = engines
+        .iter()
+        .filter(|e| e.host == "server")
+        .filter_map(|e| e.pid.and_then(crate::process::resident_bytes))
+        .fold(None, |acc: Option<u64>, b| Some(acc.unwrap_or(0) + b));
+    let (late, late_since) = state.index.late_summary();
+    let now = cereyan_core::now_micros();
+    pool_lines(
+        &mut out,
+        &report,
+        resident,
+        late,
+        late_since.map(|t| (now - t).max(0) as u64 / 1_000_000),
     );
 
     header(
@@ -816,5 +914,76 @@ mod resource_line_tests {
         let mut out = String::new();
         resource_lines(&mut out, &[]);
         assert!(out.is_empty());
+    }
+
+    fn report_after(exits: &[crate::supervisor::ExitReason]) -> crate::supervisor::EnginesReport {
+        let mut exited: std::collections::BTreeMap<&'static str, u64> =
+            crate::supervisor::ExitReason::ALL
+                .iter()
+                .map(|r| (r.as_str(), 0))
+                .collect();
+        for r in exits {
+            *exited.get_mut(r.as_str()).unwrap() += 1;
+        }
+        crate::supervisor::EnginesReport {
+            engines: vec![],
+            retiring: vec![crate::supervisor::RetiringInfo {
+                id: "e1".into(),
+                age_secs: 0,
+            }],
+            counters: crate::supervisor::PoolCountersInfo {
+                spawned: 7,
+                spawn_failed: 2,
+                exited,
+                reaped: 5,
+                killed: 1,
+            },
+        }
+    }
+
+    #[test]
+    fn pool_counters_and_gauges_are_rendered() {
+        use crate::supervisor::ExitReason;
+        let report = report_after(&[ExitReason::MaxRuns, ExitReason::Evicted]);
+        let mut out = String::new();
+        pool_lines(&mut out, &report, Some(4096), 516, Some(10_800));
+        for expected in [
+            "cereyan_engine_spawns_total 7",
+            "cereyan_engine_spawn_failures_total 2",
+            "cereyan_engines_reaped_total 5",
+            "cereyan_engines_killed_total 1",
+            "cereyan_engine_exits_total{reason=\"max_runs\"} 1",
+            "cereyan_engine_exits_total{reason=\"evicted\"} 1",
+            "cereyan_engine_exits_total{reason=\"yielded\"} 0",
+            "cereyan_engines_retiring 1",
+            "cereyan_engines_resident_bytes 4096",
+            "cereyan_runs_late 516",
+            "cereyan_runs_late_oldest_seconds 10800",
+            "# TYPE cereyan_engine_exits_total counter",
+            "# TYPE cereyan_runs_late gauge",
+        ] {
+            assert!(
+                out.lines().any(|l| l == expected),
+                "missing {expected:?} in\n{out}"
+            );
+        }
+        assert_eq!(
+            out.lines()
+                .filter(|l| l.starts_with("cereyan_engine_exits_total{"))
+                .count(),
+            ExitReason::ALL.len(),
+            "every reason, zeros included"
+        );
+    }
+
+    #[test]
+    fn unreadable_memory_is_left_out_and_no_backlog_reads_zero() {
+        let mut out = String::new();
+        pool_lines(&mut out, &report_after(&[]), None, 0, None);
+        assert!(!out.contains("cereyan_engines_resident_bytes"));
+        assert!(out.lines().any(|l| l == "cereyan_runs_late 0"));
+        assert!(out
+            .lines()
+            .any(|l| l == "cereyan_runs_late_oldest_seconds 0"));
     }
 }

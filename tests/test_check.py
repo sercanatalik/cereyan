@@ -249,3 +249,41 @@ def test_check_warns_about_agents_on_a_host_without_the_extra(tmp_path, monkeypa
     monkeypatch.setattr(serve, "host_features", lambda: {"pydantic_ai": "2.55.0"})
     report = check.check_directory(str(tmp_path))
     assert not [f for f in report["findings"] if f["kind"] == "agents"]
+
+
+def _module(project: str, name: str) -> str:
+    return f'''
+from cereyan import App
+app = App("{project}")
+
+@app.flow
+def {name}():
+    pass
+'''
+
+
+def test_more_modules_than_engines_is_a_warning(run_cli, write_module):
+    for i in range(3):
+        directory = write_module("lane", _module(f"p{i}", f"f{i}"), filename=f"m{i}.py").parent
+    (directory / "cereyan.toml").write_text("[server]\nmax_engines = 2\n")
+    report = report_of(run_cli("check", str(directory), "--json"))
+    engines = [f for f in report["findings"] if f["kind"] == "engines"]
+    assert len(engines) == 1 and engines[0]["level"] == "warning"
+    assert "3 flow modules share 2 engine(s)" in engines[0]["message"]
+
+
+def test_enough_engines_and_isolated_flows_are_not_warned_about(run_cli, write_module):
+    for i in range(3):
+        directory = write_module("lane", _module(f"p{i}", f"f{i}"), filename=f"m{i}.py").parent
+    # An isolated flow starts a fresh engine per run, so it does not count.
+    write_module("lane", '''
+from cereyan import App
+app = App("iso")
+
+@app.flow(isolated=True)
+def once():
+    pass
+''', filename="m3.py")
+    (directory / "cereyan.toml").write_text("[server]\nmax_engines = 3\n")
+    report = report_of(run_cli("check", str(directory), "--json"))
+    assert not [f for f in report["findings"] if f["kind"] == "engines"], report["findings"]

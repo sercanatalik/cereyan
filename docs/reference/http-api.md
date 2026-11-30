@@ -1085,6 +1085,14 @@ A run on a worker used a `LocalTarget` outside the worker's shared paths.
 | 422 | Missing or unknown scope |
 | 500 | The copy failed; nothing was deleted |
 
+### `GET /api/engines`
+
+Every engine, unreaped engine processes, and the pool counters.
+
+| Status | Body |
+|---|---|
+| 200 | [`EnginesReport`](#enginesreport) (application/json) |
+
 ### `GET /api/metrics`
 
 | Status | Body |
@@ -1656,6 +1664,31 @@ One entry of a run's effect journal: a flow-body effect, by slot and hash.
 | `resource` | null or [`Resource`](#resource) | no |  |
 | `run_id` | integer or null (int64) | no |  |
 
+### `EngineInfo`
+
+One engine with everything the server knows about it: `GET /api/engines`,
+the `engines` of `GET /api/server` and the MCP `server_health` tool.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `adopted` | boolean | yes | Started by an earlier server, or not started by this one. |
+| `current_run` | integer or null (int64) | no |  |
+| `exit_reason` | null or [`ExitReason`](#exitreason) | no |  |
+| `exit_requested` | boolean | yes |  |
+| `host` | string | yes | `server`, or the worker's name. |
+| `id` | string | yes |  |
+| `idle_secs` | integer or null (int64) | no | Seconds since it became idle, when it has no run. |
+| `isolated` | boolean | yes |  |
+| `module` | string | yes |  |
+| `nice` | integer (int32) | yes |  |
+| `pid` | integer or null (int32) | no |  |
+| `polled` | boolean | yes | Whether it has asked for work since it started. |
+| `runs_done` | integer (int32) | yes |  |
+| `slot` | integer | yes | Its processor slot on that host, from 1. |
+| `source_dir` | string | yes |  |
+| `status` | string | yes | `starting`, `idle`, `running`, `draining`, or `exiting` (idle and told to exit, not yet gone). |
+| `uptime_secs` | integer (int64) | yes |  |
+
 ### `EngineStats`
 
 One of the worker's engines and the run it is executing.
@@ -1683,6 +1716,16 @@ One engine as the Queue page shows it.
 | `since_secs` | integer (int64) | yes | Seconds in the current run, or since the engine started when it has none. |
 | `slot` | integer | yes | The processor slot on that host, from 1. |
 | `status` | string | yes | `starting`, `idle`, `running` or `draining`. |
+
+### `EnginesReport`
+
+`GET /api/engines`.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `counters` | [`PoolCountersInfo`](#poolcountersinfo) | yes |  |
+| `engines` | [`EngineInfo`](#engineinfo)[] | yes |  |
+| `retiring` | [`RetiringInfo`](#retiringinfo)[] | yes | Best effort: an entry being reaped at this instant can be missing. |
 
 ### `EnvVariable`
 
@@ -2038,6 +2081,18 @@ A continuous schedule that is paused: its loop has no run waiting.
 | `approvals` | string | no |  |
 | `once` | array of string | no |  |
 
+### `PoolCountersInfo`
+
+The pool counters since the server started.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `exited` | object | yes | Exits by reason; every reason is present. |
+| `killed` | integer (int64) | yes |  |
+| `reaped` | integer (int64) | yes |  |
+| `spawn_failed` | integer (int64) | yes |  |
+| `spawned` | integer (int64) | yes |  |
+
 ### `PrefilterBody`
 
 | Field | Type | Required | Description |
@@ -2191,6 +2246,15 @@ What an event is about.
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `input` | any | yes | The answer handed to `wait_for_input` on the resumed attempt (any JSON). |
+
+### `RetiringInfo`
+
+An engine process that left the pool and is not reaped yet.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `age_secs` | integer (int64) | yes | Seconds since it left the pool. |
+| `id` | string | yes |  |
 
 ### `RetryBody`
 
@@ -2501,7 +2565,7 @@ A stored schedule row: the schedule itself plus policy and bookkeeping.
 |---|---|---|---|
 | `auth` | boolean | yes | Whether a token is required. |
 | `base_path` | string | yes | URL path every TCP route is served under; empty at the root. |
-| `engines` | array of any | yes |  |
+| `engines` | [`EngineInfo`](#engineinfo)[] | yes |  |
 | `exposed` | boolean | yes | Bound beyond loopback with no token required. |
 | `features` | object | yes | What this host can run beyond flows: `pydantic_ai` is the extra's version, or null. |
 | `home` | string | yes |  |

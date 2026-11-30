@@ -17,6 +17,7 @@
   "/api/engine/local-path",
   "/api/engine/report",
   "/api/engine/work",
+  "/api/engines",
   "/api/events",
   "/api/events/{id}",
   "/api/flows",

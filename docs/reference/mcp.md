@@ -92,7 +92,7 @@ Recorded from real responses, so a model knows what it gets without a second cal
 | `list_schedules` | `schedules` | `active`, `catchup`, `catchup_max`, `flow`, `id`, `loop_state`, `next_fire`, `paused_reason`, `paused_until`, `project`, `schedule`, `source` |
 | `list_variables` | `variables` | `created_at`, `name`, `secret`, `tags`, `updated_at`, `value` |
 | `run_logs` | `logs` | `id`, `level`, `logger`, `message`, `run_id`, `task_run_id`, `timestamp` |
-| `server_health` | `engines` | `adopted`, `current_run`, `exit_requested`, `id`, `isolated`, `module`, `nice`, `pid`, `runs_done`, `source_dir`, `uptime_secs` |
+| `server_health` | `engines` | `adopted`, `current_run`, `exit_reason`, `exit_requested`, `host`, `id`, `idle_secs`, `isolated`, `module`, `nice`, `pid`, `polled`, `runs_done`, `slot`, `source_dir`, `status`, `uptime_secs` |
 
 ## Resources
 

@@ -283,6 +283,17 @@ class Client:
         """``POST /api/runs/{id}/cancel``: cancel a queued run at once or ask a running one to stop."""
         return self._request("POST", f"/api/runs/{run_id}/cancel")
 
+    def bulk_runs(self, filter: dict[str, Any], action: str, *, dry_run: bool = False) -> dict:
+        """``POST /api/runs/bulk``: apply ``action`` (``cancel``, ``delete`` or ``rerun``) to every run
+        ``filter`` matches (the ``GET /api/runs`` filters as a dict, capped at 10,000 matches).
+        With ``dry_run`` nothing changes; the result counts ``matched`` and ``affected``."""
+        return self._request("POST", "/api/runs/bulk", body={"filter": filter, "action": action, "dry_run": dry_run})
+
+    def engines(self) -> dict:
+        """``GET /api/engines``: every engine with its status, engine processes not reaped yet
+        (``retiring``), and the pool counters."""
+        return self._request("GET", "/api/engines")
+
     def delete_run(self, run_id: int) -> None:
         """``DELETE /api/runs/{id}``: remove a finished run and its task runs, logs, and artifacts."""
         self._request("DELETE", f"/api/runs/{run_id}")

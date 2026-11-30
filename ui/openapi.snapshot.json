@@ -1262,6 +1262,113 @@
         ],
         "type": "object"
       },
+      "EngineInfo": {
+        "description": "One engine with everything the server knows about it: `GET /api/engines`,\nthe `engines` of `GET /api/server` and the MCP `server_health` tool.",
+        "properties": {
+          "adopted": {
+            "description": "Started by an earlier server, or not started by this one.",
+            "type": "boolean"
+          },
+          "current_run": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "exit_reason": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ExitReason",
+                "description": "Why it was told to exit, when it was."
+              }
+            ]
+          },
+          "exit_requested": {
+            "type": "boolean"
+          },
+          "host": {
+            "description": "`server`, or the worker's name.",
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "idle_secs": {
+            "description": "Seconds since it became idle, when it has no run.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "isolated": {
+            "type": "boolean"
+          },
+          "module": {
+            "type": "string"
+          },
+          "nice": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pid": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "polled": {
+            "description": "Whether it has asked for work since it started.",
+            "type": "boolean"
+          },
+          "runs_done": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "slot": {
+            "description": "Its processor slot on that host, from 1.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source_dir": {
+            "type": "string"
+          },
+          "status": {
+            "description": "`starting`, `idle`, `running`, `draining`, or `exiting` (idle and told\nto exit, not yet gone).",
+            "type": "string"
+          },
+          "uptime_secs": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "module",
+          "source_dir",
+          "isolated",
+          "nice",
+          "runs_done",
+          "adopted",
+          "exit_requested",
+          "uptime_secs",
+          "status",
+          "polled",
+          "host",
+          "slot"
+        ],
+        "type": "object"
+      },
       "EngineStats": {
         "description": "One of the worker's engines and the run it is executing.",
         "properties": {
@@ -1353,6 +1460,33 @@
           "status",
           "module",
           "since_secs"
+        ],
+        "type": "object"
+      },
+      "EnginesReport": {
+        "description": "`GET /api/engines`.",
+        "properties": {
+          "counters": {
+            "$ref": "#/components/schemas/PoolCountersInfo"
+          },
+          "engines": {
+            "items": {
+              "$ref": "#/components/schemas/EngineInfo"
+            },
+            "type": "array"
+          },
+          "retiring": {
+            "description": "Best effort: an entry being reaped at this instant can be missing.",
+            "items": {
+              "$ref": "#/components/schemas/RetiringInfo"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "engines",
+          "retiring",
+          "counters"
         ],
         "type": "object"
       },
@@ -2633,6 +2767,43 @@
         },
         "type": "object"
       },
+      "PoolCountersInfo": {
+        "description": "The pool counters since the server started.",
+        "properties": {
+          "exited": {
+            "description": "Exits by reason; every reason is present.",
+            "type": "object"
+          },
+          "killed": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reaped": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "spawn_failed": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "spawned": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "spawned",
+          "spawn_failed",
+          "exited",
+          "reaped",
+          "killed"
+        ],
+        "type": "object"
+      },
       "PrefilterBody": {
         "properties": {
           "skip": {
@@ -3120,6 +3291,25 @@
         },
         "required": [
           "input"
+        ],
+        "type": "object"
+      },
+      "RetiringInfo": {
+        "description": "An engine process that left the pool and is not reaped yet.",
+        "properties": {
+          "age_secs": {
+            "description": "Seconds since it left the pool.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "age_secs"
         ],
         "type": "object"
       },
@@ -4636,7 +4826,9 @@
             "type": "string"
           },
           "engines": {
-            "items": {},
+            "items": {
+              "$ref": "#/components/schemas/EngineInfo"
+            },
             "type": "array"
           },
           "exposed": {
@@ -7000,6 +7192,27 @@
         },
         "tags": [
           "engine"
+        ]
+      }
+    },
+    "/api/engines": {
+      "get": {
+        "operationId": "list_engines",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnginesReport"
+                }
+              }
+            },
+            "description": ""
+          }
+        },
+        "summary": "Every engine, unreaped engine processes, and the pool counters.",
+        "tags": [
+          "engines"
         ]
       }
     },

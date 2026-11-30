@@ -581,14 +581,20 @@
           "engines": [
             "adopted",
             "current_run",
+            "exit_reason",
             "exit_requested",
+            "host",
             "id",
+            "idle_secs",
             "isolated",
             "module",
             "nice",
             "pid",
+            "polled",
             "runs_done",
+            "slot",
             "source_dir",
+            "status",
             "uptime_secs"
           ]
         },

@@ -58,6 +58,11 @@ pub struct ServeConfig {
     pub max_engines: usize,
     #[serde(default = "default_engine_max_runs")]
     pub engine_max_runs: u32,
+    /// Distinct modules among the served flows that keep an engine (not
+    /// isolated): each needs its own engine, so more of them than `max_engines`
+    /// is warned about at startup. 0 when unknown.
+    #[serde(default)]
+    pub module_count: usize,
     #[serde(default = "default_grace")]
     pub cancel_grace_secs: u64,
     #[serde(default = "default_heartbeat")]

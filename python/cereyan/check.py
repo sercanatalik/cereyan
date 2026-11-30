@@ -139,7 +139,7 @@ def check_directory(directory: str, now: datetime | str | None = None) -> dict[s
     """
     from . import engine
     from .config import load_project_config
-    from .serve import discover_modules, host_features, import_modules
+    from .serve import discover_modules, engine_module_count, host_features, import_modules
 
     directory = os.path.abspath(directory)
     if not os.path.isdir(directory):
@@ -174,6 +174,21 @@ def check_directory(directory: str, now: datetime | str | None = None) -> dict[s
     rules = [r for app in registered for r in app.rules]
     totals = resource_totals(directory)
     sources = _resolve_sources(flows)
+
+    # Every module needs its own engine; fewer engines than modules means
+    # engines are stopped and started to make room for each other.
+    engine_modules = engine_module_count(flows)
+    try:
+        max_engines = int((load_project_config(directory).get("server") or {}).get("max_engines") or 1)
+    except (TypeError, ValueError):
+        max_engines = 1
+    if engine_modules > max_engines:
+        findings.append(_finding(
+            "warning", "engines",
+            f"{engine_modules} flow modules share {max_engines} engine(s): [server] max_engines in cereyan.toml "
+            f"(or the default of 1) is below the number of modules, so engines will be stopped and started to "
+            f"make room for each other. Raise it to at least {engine_modules}; --max-engines overrides it at serve time",
+        ))
 
     flow_reports: list[dict[str, Any]] = []
     for f in flows:
