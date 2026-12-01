@@ -1478,8 +1478,12 @@ impl Supervisor {
         mtime
     }
 
-    /// The newest mtime among the modules seen for a project key's directory.
+    /// The newest mtime among the modules seen for a project key's directory,
+    /// leaving out any in the future: a file copied with a skewed clock is no
+    /// edit, and counting it would retire every engine started before that
+    /// time, one after another, until the clock caught up.
     fn project_mtime(&self, key: &EngineKey) -> Option<SystemTime> {
+        let now = SystemTime::now();
         let modules: Vec<String> = self
             .project_modules
             .lock()
@@ -1496,6 +1500,7 @@ impl Supervisor {
                 }
                 .module_mtime()
             })
+            .filter(|mtime| *mtime <= now)
             .max()
     }
 
@@ -2715,13 +2720,18 @@ impl Supervisor {
         }
         engine.run_since = None;
         engine.drained_at = None;
-        // A project engine starts with no baseline (its key names no file):
-        // the first poll takes it, and modules it imports later are imported
-        // as they are then.
-        if engine.module_mtime.is_none() && key.is_project() && location == Location::Local {
-            engine.module_mtime = mtime;
+        // A project engine's key names no file, so its baseline is a time:
+        // its first poll. It imports each module at that module's first run,
+        // which comes later, so only a module written after that moment can
+        // differ from what it imported. Comparing against the newest mtime
+        // seen instead would retire it whenever a module older than that but
+        // newer than the others ran for the first time.
+        let project = key.is_project() && location == Location::Local;
+        if project && engine.module_mtime.is_none() {
+            engine.module_mtime = Some(SystemTime::now());
         }
         let stale = match (engine.module_mtime, mtime) {
+            (Some(a), Some(b)) if project => b > a,
             (Some(a), Some(b)) => a != b,
             _ => false,
         };
@@ -6373,7 +6383,7 @@ mod project_scope_tests {
             .write(true)
             .open(&path)
             .unwrap()
-            .set_modified(SystemTime::now() + Duration::from_secs(60))
+            .set_modified(SystemTime::now())
             .unwrap();
         s.mtimes.lock().unwrap().clear();
         let decision = s.take_work("p", 1, &project, "");
@@ -6382,6 +6392,67 @@ mod project_scope_tests {
             decision,
             WorkDecision::Exit(ExitReason::StaleModule)
         ));
+    }
+
+    /// Nine modules written one after another, then run in turn: each module
+    /// seen for the first time is newer than the ones before it, and none of
+    /// them is an edit.
+    #[test]
+    fn a_module_first_seen_after_the_engine_started_does_not_retire_it() {
+        let dir =
+            std::env::temp_dir().join(format!("cereyan-project-newer-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let before = SystemTime::now() - Duration::from_secs(10);
+        for (i, name) in ["mod_a.py", "mod_b.py"].iter().enumerate() {
+            let path = dir.join(name);
+            std::fs::write(&path, "x = 1\n").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(before + Duration::from_secs(i as u64))
+                .unwrap();
+        }
+        let d = dir.display().to_string();
+        let s = sup("project");
+        let project = key(&d, EngineKey::PROJECT);
+        s.enqueue(queued(1, key(&d, "mod_a")));
+        engine(&s, "p", project.clone());
+        assert_eq!(taken(s.take_work("p", 1, &project, "")), Some(1));
+        s.run_finished(1);
+        // mod_b is seen only now, and is newer than mod_a.
+        s.enqueue(queued(2, key(&d, "mod_b")));
+        s.mtimes.lock().unwrap().clear();
+        let decision = taken(s.take_work("p", 1, &project, ""));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(decision, Some(2), "the engine kept serving");
+    }
+
+    #[test]
+    fn a_module_dated_in_the_future_does_not_retire_the_engine() {
+        let dir =
+            std::env::temp_dir().join(format!("cereyan-project-future-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mod_a.py");
+        std::fs::write(&path, "x = 1\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(3600))
+            .unwrap();
+        let d = dir.display().to_string();
+        let s = sup("project");
+        let project = key(&d, EngineKey::PROJECT);
+        s.enqueue(queued(1, key(&d, "mod_a")));
+        s.enqueue(queued(2, key(&d, "mod_a")));
+        engine(&s, "p", project.clone());
+        assert_eq!(taken(s.take_work("p", 1, &project, "")), Some(1));
+        s.run_finished(1);
+        s.mtimes.lock().unwrap().clear();
+        let decision = taken(s.take_work("p", 1, &project, ""));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(decision, Some(2));
     }
 }
 
