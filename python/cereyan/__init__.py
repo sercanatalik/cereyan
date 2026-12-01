@@ -22,7 +22,7 @@ from .targets import LocalTarget, Target
 from .tasks import Task, task
 from .variables import Variable
 
-__version__ = "3.4.3"
+__version__ = "3.5.0"
 
 __all__ = [
     "receive",
