@@ -330,6 +330,32 @@ def test_task_timeout_thread_and_process(store):
     assert tasks[0]["state"]["name"] == "TimedOut" and tasks[0]["state"]["type"] == "Failed"
 
 
+def test_a_timed_task_sees_its_run(store):
+    """A task with a timeout runs its body on a thread of its own, which must
+    carry the run: its log lines and events belong to the run."""
+    from cereyan import context, emit_event, get_run_logger
+
+    seen = {}
+
+    @task(timeout_seconds=30)
+    def timed():
+        seen["run"] = context.current_run() is not None
+        get_run_logger().info("from the timed task")
+        emit_event("timed.task", {"ok": True})
+
+    @flow
+    def f():
+        timed()
+
+    f()
+    run, _ = last_run(store)
+    assert seen["run"], "the task body did not see its run"
+    logs = json.loads(store.query_logs(json.dumps({"run_id": run["id"], "limit": 100})))["items"]
+    assert any(entry["message"] == "from the timed task" for entry in logs)
+    found = json.loads(store.query_events(json.dumps({"name": "timed.task", "limit": 10})))["items"]
+    assert found and found[0]["run_id"] == run["id"]
+
+
 def test_flow_timeout_offline(store):
     @flow(timeout_seconds=0.3)
     def f():

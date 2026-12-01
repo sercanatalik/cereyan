@@ -109,6 +109,22 @@ assert report().endswith("/record-0")   # "report#1: <run name>/record-0"
 
 ::: cereyan.artifacts.create_image
 
+## Running programs
+
+See [How to run a program from a flow](../guides/run-a-program.md).
+
+::: cereyan.command.run
+
+::: cereyan.command.Tool
+
+::: cereyan.command.Result
+
+::: cereyan.command.OK
+
+::: cereyan.command.CommandFailed
+
+::: cereyan.command.TimedOut
+
 ## Variables
 
 ::: cereyan.Variable

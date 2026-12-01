@@ -257,7 +257,10 @@ class ThreadRunner(BaseRunner):
             finally:
                 done.set()
 
-        t = threading.Thread(target=body, daemon=True, name="cereyan-task-body")
+        # A new thread starts with no context: copy it, or the body would not
+        # see its run, and its logs, events and artifacts would not reach it.
+        ctx = contextvars.copy_context()
+        t = threading.Thread(target=ctx.run, args=(body,), daemon=True, name="cereyan-task-body")
         t.start()
         if not done.wait(timeout):
             raise TimeoutError(f"task exceeded {timeout} s")

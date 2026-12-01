@@ -175,6 +175,7 @@ nav:
           - Organise flows into projects and groups: guides/organise-projects-and-groups.md
           - Run tasks concurrently: guides/concurrent-tasks.md
           - Fetch from an HTTP API: guides/fetch-from-an-api.md
+          - Run a program from a flow: guides/run-a-program.md
           - Schedule a flow: guides/schedule-a-flow.md
           - Backfill a date range: guides/backfill.md
           - Limit concurrency and overlap: guides/resources-and-overlap.md

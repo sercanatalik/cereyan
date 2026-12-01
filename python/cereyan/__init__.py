@@ -9,7 +9,7 @@ from .exceptions import Abort, CereyanError, ParameterError, TaskInDoubt
 from .effects import NOT_DONE
 from .flows import Flow, flow, Unique
 from .logging import get_run_logger
-from . import artifacts, events, states, task_state
+from . import artifacts, command, events, states, task_state
 from .events import emit_event
 from .attributes import set_attributes
 from .inputs import receive, wait_for_input, publish_state
@@ -56,6 +56,7 @@ __all__ = [
     "ThreadRunner",
     "Variable",
     "artifacts",
+    "command",
     "emit_event",
     "events",
     "exponential",

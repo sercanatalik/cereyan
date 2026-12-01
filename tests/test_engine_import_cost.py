@@ -11,7 +11,7 @@ interpreter, since this test process has long since imported all of them.
 import subprocess
 import sys
 
-DEFERRED = ("http.client", "urllib.request", "email.parser", "asyncio")
+DEFERRED = ("http.client", "urllib.request", "email.parser", "asyncio", "subprocess", "queue")
 
 
 def test_an_engine_starts_without_http_client_or_asyncio():

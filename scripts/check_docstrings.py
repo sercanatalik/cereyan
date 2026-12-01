@@ -18,6 +18,7 @@ import cereyan  # noqa: E402
 
 EXTRA_MODULES = [
     "cereyan.artifacts",
+    "cereyan.command",
     "cereyan.client",
     "cereyan.schedules",
     "cereyan.targets",
