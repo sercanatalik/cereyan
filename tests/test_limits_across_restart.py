@@ -125,6 +125,10 @@ def test_an_adopted_run_keeps_its_slot_and_the_overlap_policy(lane, tmp_path):
     )
     open_gate(gate)
     assert srv.wait_run(first)["state"]["type"] == "Completed"
+    # The run reads Completed a moment before the server gives its slot back.
+    deadline = time.time() + 10
+    while slot(srv, "flow:lane/stream")["used"] != 0.0 and time.time() < deadline:
+        time.sleep(0.05)
     assert slot(srv, "flow:lane/stream")["used"] == 0.0
     os.remove(gate)
     after = srv.client.run("stream", gate=gate)["id"]

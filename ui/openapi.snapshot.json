@@ -2797,6 +2797,10 @@
             "minimum": 0,
             "type": "integer"
           },
+          "runs_let_go": {
+            "$ref": "#/components/schemas/RunsLetGo",
+            "description": "Runs an engine let go of before they ended."
+          },
           "spawn_failed": {
             "format": "int64",
             "minimum": 0,
@@ -2813,7 +2817,8 @@
           "spawn_failed",
           "exited",
           "reaped",
-          "killed"
+          "killed",
+          "runs_let_go"
         ],
         "type": "object"
       },
@@ -4287,6 +4292,28 @@
           "run_id",
           "nodes",
           "edges"
+        ],
+        "type": "object"
+      },
+      "RunsLetGo": {
+        "description": "Runs an engine asked for work without finishing, by what was done.",
+        "properties": {
+          "crashed": {
+            "description": "Started, or let go twice: ended as a crash.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "requeued": {
+            "description": "Never started: put back in line.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "requeued",
+          "crashed"
         ],
         "type": "object"
       },
@@ -6454,7 +6481,7 @@
       "name": "MIT"
     },
     "title": "cereyan",
-    "version": "3.4.2"
+    "version": "3.4.3"
   },
   "openapi": "3.1.0",
   "paths": {

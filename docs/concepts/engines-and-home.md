@@ -66,9 +66,9 @@ The Settings page lists the engines with their PID, module, runs done, and curre
 
 ## Watching the pool
 
-`GET /api/engines`, and `cereyan engines ls` in a terminal, list every engine with its status (`starting`, `idle`, `running`, `draining`, or `exiting` once told to make room), host and slot, runs done, current run, how long it has been idle, and the reason it was told to exit. They also list engine processes that have left the pool and are not reaped yet, which should only ever be momentary, and counters since the server started: engines started, failed starts, exits by reason, and processes reaped and killed. The same engine fields appear in `GET /api/server` and the MCP `server_health` tool.
+`GET /api/engines`, and `cereyan engines ls` in a terminal, list every engine with its status (`starting`, `idle`, `running`, `draining`, or `exiting` once told to make room), host and slot, runs done, current run, how long it has been idle, and the reason it was told to exit. They also list engine processes that have left the pool and are not reaped yet, which should only ever be momentary, and counters since the server started: engines started, failed starts, exits by reason, processes reaped and killed, and runs an engine let go of before they ended. The same engine fields appear in `GET /api/server` and the MCP `server_health` tool.
 
-`GET /api/metrics` exposes these for Prometheus: `cereyan_engine_spawns_total`, `cereyan_engine_spawn_failures_total`, `cereyan_engine_exits_total{reason}`, `cereyan_engines_reaped_total`, `cereyan_engines_killed_total`, `cereyan_engines_retiring`, `cereyan_engines_resident_bytes` (the engines' resident memory, on Linux and macOS), and for late runs `cereyan_runs_late` and `cereyan_runs_late_oldest_seconds`. Each is read from counters or memory the server already keeps, never the database, so scraping does not slow dispatch. Two alerts catch the failures these were added for:
+`GET /api/metrics` exposes these for Prometheus: `cereyan_engine_spawns_total`, `cereyan_engine_spawn_failures_total`, `cereyan_engine_exits_total{reason}`, `cereyan_engines_reaped_total`, `cereyan_engines_killed_total`, `cereyan_engines_retiring`, `cereyan_engines_resident_bytes` (the engines' resident memory, on Linux and macOS), `cereyan_runs_let_go_total{outcome}`, and for late runs `cereyan_runs_late` and `cereyan_runs_late_oldest_seconds`. Each is read from counters or memory the server already keeps, never the database, so scraping does not slow dispatch. Two alerts catch the failures these were added for:
 
 ```yaml
 groups:
@@ -83,7 +83,13 @@ groups:
       - alert: CereyanLateRunBacklog
         expr: cereyan_runs_late_oldest_seconds > 900
         for: 5m
+      # An engine asked for work without finishing its run. The run was queued
+      # again or ended as a crash, and the server log names it: worth a report.
+      - alert: CereyanRunLetGo
+        expr: increase(cereyan_runs_let_go_total[1h]) > 0
 ```
+
+A run is with one engine at a time. If an engine asks for work while the server still has an unfinished run on it, the server does not leave the run as it is: a run that never started goes back in line once, and a run that had started, or is let go twice, ends `Crashed` so the flow's crash reruns apply. Both are counted in `runs_let_go` and logged, and on a healthy server the count stays at 0.
 
 `cereyan_warm_engines_max` and `cereyan_processors_busy` report the two budgets, and `GET /api/engines` marks a run that holds no processor with `holds_processor: false`. A run that could start but has no engine is marked waiting, with reason `no free processor` or `no warm engine`. When the served flows have more modules than warm engines, `cereyan serve` prints a warning at startup naming both numbers, and `cereyan check` reports it from `[server] warm_engines` in `cereyan.toml` or the default for that module count.
 

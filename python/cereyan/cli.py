@@ -819,6 +819,10 @@ def cmd_engines_ls(args) -> int:
         print("\nnot reaped yet:")
         for r in report["retiring"]:
             print(f"  {r['id']}  left {r['age_secs']}s ago")
+    let_go = report.get("counters", {}).get("runs_let_go") or {}
+    if let_go.get("requeued") or let_go.get("crashed"):
+        # An engine asked for work without finishing its run: worth a look.
+        print(f"\nruns let go by their engine: {let_go.get('requeued', 0)} queued again, {let_go.get('crashed', 0)} ended as a crash")
     return EXIT_OK
 
 

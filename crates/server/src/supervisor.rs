@@ -292,6 +292,10 @@ pub struct PoolCounters {
     pub reaped: AtomicU64,
     /// Retired engine processes killed after `RETIRE_GRACE`.
     pub killed: AtomicU64,
+    /// Runs their engine let go of before starting them, put back in line.
+    pub let_go_requeued: AtomicU64,
+    /// Runs their engine let go of unfinished, ended through the crash path.
+    pub let_go_crashed: AtomicU64,
 }
 
 impl PoolCounters {
@@ -582,6 +586,17 @@ pub struct PoolCountersInfo {
     pub exited: BTreeMap<&'static str, u64>,
     pub reaped: u64,
     pub killed: u64,
+    /// Runs an engine let go of before they ended.
+    pub runs_let_go: RunsLetGo,
+}
+
+/// Runs an engine asked for work without finishing, by what was done.
+#[derive(Clone, Copy, Debug, Default, Serialize, utoipa::ToSchema)]
+pub struct RunsLetGo {
+    /// Never started: put back in line.
+    pub requeued: u64,
+    /// Started, or let go twice: ended as a crash.
+    pub crashed: u64,
 }
 
 /// `GET /api/engines`.
@@ -865,6 +880,9 @@ struct Inner {
     /// Runs whose end is being reported by their own engine right now: that
     /// engine is past the body, so `run_finished` leaves it idle, not finishing.
     engine_ending: std::collections::HashSet<i64>,
+    /// Runs put back in line once because their engine let go of them before
+    /// starting them. Cleared when the run ends or pauses.
+    relet: std::collections::HashSet<i64>,
     /// Engine processes that left the pool and are not reaped yet.
     retiring: Vec<Retiring>,
     /// Evictions and yields per module in the current minute.
@@ -994,7 +1012,25 @@ impl Inner {
         }
         k
     }
+    /// Whether an engine holds `run_id` or is being handed it.
+    fn is_held(&self, run_id: i64) -> bool {
+        self.handoff.contains_key(&run_id)
+            || self.engines.values().any(|e| e.current_run == Some(run_id))
+    }
+
+    /// Put a run in line. A run already in line, or one an engine holds or is
+    /// being handed, is left alone: callers decide to queue from a read of the
+    /// store, which cannot see a run taken a moment ago, and a run queued
+    /// again then would be handed to a second engine.
     fn push(&mut self, item: QueuedRun) {
+        if self.positions.contains_key(&item.run_id) || self.is_held(item.run_id) {
+            return;
+        }
+        self.push_unheld(item);
+    }
+
+    /// `push` for a caller that has already ruled out a held run.
+    fn push_unheld(&mut self, item: QueuedRun) {
         if self.positions.contains_key(&item.run_id) {
             return;
         }
@@ -1139,7 +1175,7 @@ pub struct Supervisor {
     /// Runs whose engine asked for work again while the server still had the
     /// run on it: the engine let go without the run ending here. The work
     /// handler drains this to end a run that was being cancelled.
-    returned: Mutex<Vec<i64>>,
+    returned: Mutex<Vec<(i64, String)>>,
     /// Whether `returned` holds anything, so a poll with nothing to report
     /// takes no extra lock.
     has_returned: std::sync::atomic::AtomicBool,
@@ -1258,17 +1294,17 @@ impl Supervisor {
         }
     }
 
-    fn note_returned(&self, run_id: i64) {
+    fn note_returned(&self, run_id: i64, engine_id: &str) {
         self.returned
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push(run_id);
+            .push((run_id, engine_id.to_string()));
         self.has_returned.store(true, Ordering::Release);
     }
 
-    /// Runs engines let go of without the run ending on the server, since the
-    /// last call. Lock-free when there are none.
-    pub fn take_returned(&self) -> Vec<i64> {
+    /// Runs engines let go of without the run ending on the server, each with
+    /// its engine, since the last call. Lock-free when there are none.
+    pub fn take_returned(&self) -> Vec<(i64, String)> {
         if !self.has_returned.swap(false, Ordering::AcqRel) {
             return Vec::new();
         }
@@ -1310,12 +1346,35 @@ impl Supervisor {
     /// for a cancel: a run not in the queue and not held has no engine and
     /// cannot get one.
     pub fn run_is_held(&self, run_id: i64) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_held(run_id)
+    }
+
+    /// Whether `run_id` is in line, or an engine holds it or is being handed
+    /// it: something will act on it without further help.
+    pub fn has_owner(&self, run_id: i64) -> bool {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.handoff.contains_key(&run_id)
-            || inner
-                .engines
-                .values()
-                .any(|e| e.current_run == Some(run_id))
+        inner.positions.contains_key(&run_id) || inner.is_held(run_id)
+    }
+
+    /// A run its engine let go of before starting it is about to be queued
+    /// again: give back what it held. Returns false when it was already
+    /// queued again once, in which case nothing is released and the caller
+    /// ends the run instead.
+    pub fn release_for_requeue(&self, run_id: i64) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !inner.relet.insert(run_id) {
+            return false;
+        }
+        inner.waiting_marked.remove(&run_id);
+        drop(inner);
+        self.resources
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .release_all(run_id);
+        true
     }
 
     /// Retire `engine_id` and tell it to exit for `reason`: counted, logged at
@@ -1727,8 +1786,17 @@ impl Supervisor {
     /// Queue many runs at once (backfills), notifying waiters once.
     pub fn enqueue_many(&self, items: Vec<QueuedRun>) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // The held runs once, not a scan of the engines per item.
+        let held: std::collections::HashSet<i64> = inner
+            .handoff
+            .keys()
+            .copied()
+            .chain(inner.engines.values().filter_map(|e| e.current_run))
+            .collect();
         for item in items {
-            inner.push(item);
+            if !held.contains(&item.run_id) {
+                inner.push_unheld(item);
+            }
         }
         drop(inner);
         self.notify.notify_waiters();
@@ -2429,7 +2497,7 @@ impl Supervisor {
             engine.idle_since = Instant::now();
         }
         if let Some(run_id) = returned {
-            self.note_returned(run_id);
+            self.note_returned(run_id, engine_id);
         }
         engine.run_since = None;
         engine.drained_at = None;
@@ -2561,7 +2629,7 @@ impl Supervisor {
         }
         engine.holds_processor = true;
         if let Some(run_id) = returned {
-            self.note_returned(run_id);
+            self.note_returned(run_id, engine_id);
         }
         engine.run_since = None;
         engine.drained_at = None;
@@ -2751,6 +2819,7 @@ impl Supervisor {
         }
         inner.remove(run_id);
         inner.waiting_marked.remove(&run_id);
+        inner.relet.remove(&run_id);
         drop(inner);
         self.resources
             .lock()
@@ -2947,6 +3016,10 @@ impl Supervisor {
                 .collect(),
             reaped: c.reaped.load(Ordering::Relaxed),
             killed: c.killed.load(Ordering::Relaxed),
+            runs_let_go: RunsLetGo {
+                requeued: c.let_go_requeued.load(Ordering::Relaxed),
+                crashed: c.let_go_crashed.load(Ordering::Relaxed),
+            },
         }
     }
 
@@ -5907,6 +5980,36 @@ mod warm_engine_tests {
         assert!(!s.run_is_held(1));
     }
 
+    /// A run an engine has taken cannot be put in line again, so no second
+    /// engine is given it: before the hand-off completes, or after.
+    #[test]
+    fn a_held_run_is_not_queued_again() {
+        if cpu_count() < 2 {
+            return;
+        }
+        let s = sup_with(json!({"max_engines": 2, "warm_engines": 4}));
+        insert(&s, served("a", "etl", 0));
+        insert(&s, served("b", "etl", 0));
+        s.enqueue(queued(1, "etl", 1));
+        assert_eq!(run_of(decide(&s, "a", "etl")), Some(1));
+        // A due timer that read "Scheduled, no engine" queues it again.
+        s.enqueue(queued(1, "etl", 1));
+        assert!(!s.queued(1), "being handed to a");
+        assert!(matches!(decide(&s, "b", "etl"), WorkDecision::Wait));
+        s.handoff_done(1);
+        s.enqueue_many(vec![queued(1, "etl", 1), queued(2, "etl", 2)]);
+        assert!(!s.queued(1), "executing on a");
+        assert_eq!(
+            run_of(decide(&s, "b", "etl")),
+            Some(2),
+            "the other run is queued"
+        );
+        // Once it ended (or paused) it is not held, and can be queued.
+        s.run_finished(1);
+        s.enqueue(queued(1, "etl", 1));
+        assert!(s.queued(1));
+    }
+
     /// An engine that asks for work while the server still has a run on it
     /// has let go of that run; the work handler is told which, once.
     #[test]
@@ -5919,7 +6022,7 @@ mod warm_engine_tests {
         assert!(s.take_returned().is_empty());
         // It comes back without the run having ended here.
         assert!(matches!(decide(&s, "a", "etl"), WorkDecision::Wait));
-        assert_eq!(s.take_returned(), vec![1]);
+        assert_eq!(s.take_returned(), vec![(1, "a".to_string())]);
         assert!(s.take_returned().is_empty(), "reported once");
         assert!(!s.run_is_held(1));
     }

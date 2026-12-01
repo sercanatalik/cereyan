@@ -286,6 +286,23 @@ fn pool_lines(
     }
     header(
         out,
+        "cereyan_runs_let_go_total",
+        "counter",
+        "Runs an engine asked for work without finishing, by what was done with them.",
+    );
+    for (outcome, value) in [
+        ("requeued", c.runs_let_go.requeued),
+        ("crashed", c.runs_let_go.crashed),
+    ] {
+        line(
+            out,
+            "cereyan_runs_let_go_total",
+            &[("outcome", outcome)],
+            value,
+        );
+    }
+    header(
+        out,
         "cereyan_engine_exits_total",
         "counter",
         "Engines told to exit, by reason.",
@@ -975,6 +992,10 @@ mod resource_line_tests {
                 exited,
                 reaped: 5,
                 killed: 1,
+                runs_let_go: crate::supervisor::RunsLetGo {
+                    requeued: 3,
+                    crashed: 0,
+                },
             },
         }
     }
@@ -990,6 +1011,8 @@ mod resource_line_tests {
             "cereyan_engine_spawn_failures_total 2",
             "cereyan_engines_reaped_total 5",
             "cereyan_engines_killed_total 1",
+            "cereyan_runs_let_go_total{outcome=\"requeued\"} 3",
+            "cereyan_runs_let_go_total{outcome=\"crashed\"} 0",
             "cereyan_engine_exits_total{reason=\"max_runs\"} 1",
             "cereyan_engine_exits_total{reason=\"evicted\"} 1",
             "cereyan_engine_exits_total{reason=\"yielded\"} 0",

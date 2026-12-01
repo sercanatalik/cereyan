@@ -328,6 +328,14 @@ class ServerProcess:
         for pid in pids:
             kill(pid)
         self.log.close()
+        # A run its engine let go of is rare and worth knowing about: a soak
+        # collects the server's lines about it in the file this names.
+        sink = os.environ.get("CEREYAN_TEST_LET_GO_LOG")
+        if sink:
+            lines = [ln for ln in self.read_log().splitlines() if " let go by " in ln]
+            if lines:
+                with open(sink, "a", encoding="utf-8") as fh:
+                    fh.write("\n".join(lines) + "\n")
         return self.proc.returncode
 
     def wait_run(self, run_id: int, timeout: float = 30.0, until=None) -> dict:

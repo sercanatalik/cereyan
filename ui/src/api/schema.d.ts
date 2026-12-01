@@ -2484,6 +2484,8 @@ export interface components {
             killed: number;
             /** Format: int64 */
             reaped: number;
+            /** @description Runs an engine let go of before they ended. */
+            runs_let_go: components["schemas"]["RunsLetGo"];
             /** Format: int64 */
             spawn_failed: number;
             /** Format: int64 */
@@ -2990,6 +2992,19 @@ export interface components {
             nodes: components["schemas"]["GraphNode"][];
             /** Format: int64 */
             run_id: number;
+        };
+        /** @description Runs an engine asked for work without finishing, by what was done. */
+        RunsLetGo: {
+            /**
+             * Format: int64
+             * @description Started, or let go twice: ended as a crash.
+             */
+            crashed: number;
+            /**
+             * Format: int64
+             * @description Never started: put back in line.
+             */
+            requeued: number;
         };
         RunsPage: {
             items: components["schemas"]["Run"][];

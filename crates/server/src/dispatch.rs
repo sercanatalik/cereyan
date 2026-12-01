@@ -1086,8 +1086,8 @@ mod priority_tests {
         let st = state.clone();
         tokio::task::spawn_blocking(move || {
             let _ = st.supervisor.take_work("e1", 1, &key, "");
-            for run_id in st.supervisor.take_returned() {
-                crate::api::engine::end_cancelling(&st, run_id);
+            for (run_id, engine) in st.supervisor.take_returned() {
+                crate::api::engine::settle_returned(&st, run_id, &engine);
             }
         })
         .await
@@ -1098,6 +1098,165 @@ mod priority_tests {
         let (_, future) = plain_run(&state, "later", Some(later));
         cancel_inner(&state, &future).await.unwrap();
         assert_eq!(state_type_of(&state, future.id), StateType::Cancelled);
+    }
+
+    /// Poll as engine `id` of `flow`'s module and settle what it let go of,
+    /// as the work handler does.
+    async fn poll_as(
+        state: &Arc<AppState>,
+        id: &'static str,
+        flow: &Flow,
+    ) -> (
+        crate::supervisor::WorkDecision,
+        Vec<crate::api::engine::Settled>,
+    ) {
+        let key = crate::supervisor::EngineKey::from_flow(flow);
+        let st = state.clone();
+        tokio::task::spawn_blocking(move || {
+            let decision = st.supervisor.take_work(id, 1, &key, "");
+            let settled = st
+                .supervisor
+                .take_returned()
+                .into_iter()
+                .map(|(run, engine)| crate::api::engine::settle_returned(&st, run, &engine))
+                .collect();
+            (decision, settled)
+        })
+        .await
+        .unwrap()
+    }
+
+    fn let_go_counts(state: &AppState) -> (u64, u64) {
+        let c = state.supervisor.counters_info().runs_let_go;
+        (c.requeued, c.crashed)
+    }
+
+    /// An engine that asks for work again without starting the run it was
+    /// handed: the run goes back in line once, with its place, and a second
+    /// time it ends as a crash.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_let_go_before_starting_is_queued_again_once() {
+        use crate::api::engine::Settled;
+        use crate::supervisor::WorkDecision;
+        let dir = TempDir::new().unwrap();
+        let state = state_with_flows(&dir, &[("p", "etl", None, None)]);
+        state.supervisor.set_warm_engines(8);
+        let (flow, run) = plain_run(&state, "lost", None);
+        enqueue_run(&state, &run, &flow, None);
+        let (taken, _) = poll_as(&state, "e1", &flow).await;
+        assert!(matches!(taken, WorkDecision::Run(id) if id == run.id));
+        state.supervisor.handoff_done(run.id);
+        let lease = state
+            .store
+            .claim_run(run.id, "server", Some(1), None)
+            .unwrap();
+        state
+            .transition_run(run.id, State::new(StateType::Pending), false)
+            .unwrap();
+        // The engine gives up and asks for work: the same poll hands the run
+        // out again, to this engine or another, under a new lease.
+        let (again, settled) = poll_as(&state, "e1", &flow).await;
+        assert_eq!(settled, vec![Settled::Requeued]);
+        assert_eq!(let_go_counts(&state), (1, 0));
+        let now = state.store.get_run(run.id).unwrap().unwrap();
+        assert_eq!(now.state.state_type, StateType::Scheduled);
+        assert_eq!(now.engine_pid, None);
+        assert!(
+            state.supervisor.has_owner(run.id),
+            "in line, or taken again"
+        );
+        let _ = again;
+        // Whoever has it now takes a new lease: the old one is stale.
+        if state.supervisor.queued(run.id) {
+            let (taken, _) = poll_as(&state, "e2", &flow).await;
+            assert!(matches!(taken, WorkDecision::Run(id) if id == run.id));
+        }
+        state.supervisor.handoff_done(run.id);
+        let next = state
+            .store
+            .claim_run(run.id, "server", Some(1), None)
+            .unwrap();
+        assert!(next > lease);
+        // Let go a second time before starting: not a third hand-out.
+        let holder = if state
+            .supervisor
+            .engine_for_run(run.id)
+            .map(|e| e.0)
+            .as_deref()
+            == Some("e2")
+        {
+            "e2"
+        } else {
+            "e1"
+        };
+        let (_, settled) = poll_as(&state, holder, &flow).await;
+        assert_eq!(settled, vec![Settled::Crashed]);
+        assert_eq!(let_go_counts(&state), (1, 1));
+        let ended = state.store.get_run(run.id).unwrap().unwrap();
+        assert!(ended.state.is_terminal(), "{:?}", ended.state);
+        assert!(!state.supervisor.has_owner(run.id));
+    }
+
+    /// An engine that asks for work again while its run is Running: the body
+    /// began, so the run ends as a crash, naming the cause.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_running_run_let_go_ends_as_a_crash() {
+        use crate::api::engine::Settled;
+        let dir = TempDir::new().unwrap();
+        let state = state_with_flows(&dir, &[("p", "etl", None, None)]);
+        state.supervisor.set_warm_engines(8);
+        let (flow, run) = plain_run(&state, "dropped", None);
+        enqueue_run(&state, &run, &flow, None);
+        poll_as(&state, "e1", &flow).await;
+        state.supervisor.handoff_done(run.id);
+        for next in [StateType::Pending, StateType::Running] {
+            state
+                .transition_run(run.id, State::new(next), false)
+                .unwrap();
+        }
+        let (_, settled) = poll_as(&state, "e1", &flow).await;
+        assert_eq!(settled, vec![Settled::Crashed]);
+        let ended = state.store.get_run(run.id).unwrap().unwrap();
+        let said = format!("{:?} {:?}", ended.state.message, ended.state.details);
+        assert!(ended.state.is_terminal());
+        assert!(said.contains("let go of the run"), "{said}");
+        assert_eq!(let_go_counts(&state), (0, 1));
+    }
+
+    /// Nothing is done for a run that ended, paused, or is with someone else.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_that_ended_or_has_an_owner_is_left_alone() {
+        use crate::api::engine::{settle_returned, Settled};
+        let dir = TempDir::new().unwrap();
+        let state = state_with_flows(&dir, &[("p", "etl", None, None)]);
+        state.supervisor.set_warm_engines(8);
+        // Completed.
+        let (flow, done) = plain_run(&state, "done", None);
+        enqueue_run(&state, &done, &flow, None);
+        poll_as(&state, "e1", &flow).await;
+        state.supervisor.handoff_done(done.id);
+        for next in [StateType::Pending, StateType::Running, StateType::Completed] {
+            state
+                .transition_run(done.id, State::new(next), false)
+                .unwrap();
+        }
+        let (_, settled) = poll_as(&state, "e1", &flow).await;
+        assert!(settled.is_empty(), "an ended run is not reported as let go");
+        assert_eq!(settle_returned(&state, done.id, "e1"), Settled::Nothing);
+        // In line.
+        let (flow, waiting) = plain_run(&state, "waiting", None);
+        enqueue_run(&state, &waiting, &flow, None);
+        assert_eq!(settle_returned(&state, waiting.id, "e9"), Settled::Nothing);
+        assert!(state.supervisor.queued(waiting.id));
+        // Held by an engine.
+        poll_as(&state, "e1", &flow).await;
+        assert_eq!(settle_returned(&state, waiting.id, "e9"), Settled::Nothing);
+        assert_eq!(let_go_counts(&state), (0, 0));
+        assert_eq!(
+            state_type_of(&state, waiting.id),
+            StateType::Scheduled,
+            "untouched"
+        );
     }
 
     /// A run takes its own priority when nothing depends on it.

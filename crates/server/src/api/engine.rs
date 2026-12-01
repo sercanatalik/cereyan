@@ -140,6 +140,106 @@ pub(crate) fn end_cancelling(state: &AppState, run_id: i64) {
     }
 }
 
+/// What was done with a run its engine let go of.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum Settled {
+    /// Ended, paused, or with another engine: nothing to do.
+    Nothing,
+    Cancelled,
+    Requeued,
+    Crashed,
+}
+
+/// An engine asked for work while the server still had `run_id` on it: the
+/// engine is done with the run, whatever state it left it in. A run being
+/// cancelled is over; one that never started goes back in line, once; one
+/// that started, or is let go a second time, ends as a crash so the flow's
+/// crash reruns apply. Without this the run would keep its state for ever
+/// with no engine.
+pub(crate) fn settle_returned(state: &Arc<AppState>, run_id: i64, engine_id: &str) -> Settled {
+    use cereyan_core::StateType;
+    let Some(indexed) = state.index.get(run_id) else {
+        return Settled::Nothing;
+    };
+    let was = indexed.state.state_type;
+    match was {
+        StateType::Cancelling => {
+            end_cancelling(state, run_id);
+            return Settled::Cancelled;
+        }
+        StateType::Pending | StateType::Scheduled | StateType::Running => {}
+        _ => return Settled::Nothing,
+    }
+    // Back in line already (an aborted hand-off), or with another engine.
+    if state.supervisor.has_owner(run_id) {
+        return Settled::Nothing;
+    }
+    let requeue = was != StateType::Running && state.supervisor.release_for_requeue(run_id);
+    let outcome = if requeue && requeue_let_go(state, run_id, was) {
+        state
+            .supervisor
+            .counters
+            .let_go_requeued
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Settled::Requeued
+    } else {
+        crate::dispatch::crash_run(
+            state,
+            run_id,
+            "the engine let go of the run before it ended",
+        );
+        state
+            .supervisor
+            .counters
+            .let_go_crashed
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Settled::Crashed
+    };
+    eprintln!(
+        "cereyan: run {run_id} ({was:?}) let go by {engine_id}: {}",
+        if outcome == Settled::Requeued {
+            "queued again"
+        } else {
+            "ended as a crash"
+        }
+    );
+    outcome
+}
+
+/// Put a run that never started back in line as dispatch queues it, with its
+/// needs, priority and place. Returns false when it could not be queued.
+fn requeue_let_go(state: &Arc<AppState>, run_id: i64, was: cereyan_core::StateType) -> bool {
+    use cereyan_core::StateType;
+    if was == StateType::Pending {
+        let back = cereyan_core::State::new(StateType::Scheduled)
+            .with_message("queued again: its engine let go of it before starting it");
+        if !matches!(
+            state.transition_run(run_id, back, false),
+            Ok(crate::state::TransitionResult::Accepted(_))
+        ) {
+            return false;
+        }
+    }
+    // No engine owns it now; the next claim takes a new lease, so a late
+    // report from the engine that let go is refused.
+    let _ = state.store.set_run_engine(run_id, None, None);
+    state.index.update(run_id, |r| {
+        r.engine_pid = None;
+        r.engine_id = None;
+    });
+    let Ok(Some(run)) = state.store.get_run(run_id) else {
+        return false;
+    };
+    let Ok(Some(flow)) = state.store.get_flow(run.flow_id) else {
+        return false;
+    };
+    let options = cereyan_core::FlowOptions::from_map(&flow.options);
+    crate::dispatch::declare_limits(state, &flow, &options, &run);
+    crate::dispatch::queue_run(state, &run, &flow, &options, None);
+    state.supervisor.ensure_capacity(state);
+    true
+}
+
 async fn build_work_item(state: &Arc<AppState>, run_id: i64) -> ApiResult<Option<WorkItem>> {
     let Some(run) = state.store.get_run(run_id)? else {
         return Ok(None);
@@ -340,8 +440,8 @@ pub async fn work(
                 let decision = st.supervisor.take_work(&engine_id, pid, &key, &url);
                 // An engine that asks for work has let go of its run: one that
                 // was being cancelled is over.
-                for run_id in st.supervisor.take_returned() {
-                    end_cancelling(&st, run_id);
+                for (run_id, engine) in st.supervisor.take_returned() {
+                    settle_returned(&st, run_id, &engine);
                 }
                 let handoff = match decision {
                     WorkDecision::Run(run_id) => Some(Handoff::new(&st, run_id)),
