@@ -6222,6 +6222,10 @@
             "description": "The external id of the run that started this logical attempt; every\ntask call's effect key derives from it.",
             "type": "string"
           },
+          "module": {
+            "description": "The flow's module. A project-scoped engine imports it before the run or\njob; an engine started for one module already has it.",
+            "type": "string"
+          },
           "options": {
             "type": "object"
           },

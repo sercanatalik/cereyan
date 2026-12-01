@@ -36,7 +36,7 @@ cereyan run [-h] [--param NAME=VALUE] [--quiet] [--at AT] [--in DURATION] [--jso
 ## `cereyan serve`
 
 ```text
-cereyan serve [-h] [--host HOST] [--port PORT] [--max-engines MAX_ENGINES] [--warm-engines WARM_ENGINES] [--engine-max-runs ENGINE_MAX_RUNS] [--no-open] [--crash-retries CRASH_RETRIES] [--token TOKEN] [--socket SOCKET] [--base-path BASE_PATH] [--enable-auth] [--auth-cookie AUTH_COOKIE] [--auth-scope AUTH_SCOPE] [--login-url LOGIN_URL] [--allowed-host HOST] [--allow-unauthenticated] [--mcp-read-only] [--metrics-public] [--public-url PUBLIC_URL] [dir]
+cereyan serve [-h] [--host HOST] [--port PORT] [--max-engines MAX_ENGINES] [--engine-scope {module,project}] [--warm-engines WARM_ENGINES] [--engine-max-runs ENGINE_MAX_RUNS] [--no-open] [--crash-retries CRASH_RETRIES] [--token TOKEN] [--socket SOCKET] [--base-path BASE_PATH] [--enable-auth] [--auth-cookie AUTH_COOKIE] [--auth-scope AUTH_SCOPE] [--login-url LOGIN_URL] [--allowed-host HOST] [--allow-unauthenticated] [--mcp-read-only] [--metrics-public] [--public-url PUBLIC_URL] [dir]
 ```
 
 | Argument | Meaning |
@@ -48,6 +48,7 @@ cereyan serve [-h] [--host HOST] [--port PORT] [--max-engines MAX_ENGINES] [--wa
 | `--host` `HOST` | bind address (also CEREYAN_HOST or [server] host; default 127.0.0.1). |
 | `--port` `PORT` | TCP port (also CEREYAN_PORT or [server] port; default 4200, 0 picks a free port). |
 | `--max-engines` `MAX_ENGINES` | processors: runs that may execute at once (default 1, at most the CPU count; also [server] max_engines). |
+| `--engine-scope` `ENGINE_SCOPE` | what a warm engine serves: one flow module (default) or every module of its directory (also [server] engine_scope). |
 | `--warm-engines` `WARM_ENGINES` | engine processes kept warm, idle or busy (default one per flow module, at most twice the CPU count; also [server] warm_engines). |
 | `--engine-max-runs` `ENGINE_MAX_RUNS` | recycle an engine after this many runs (also [server] engine_max_runs). |
 | `--no-open` | do not open the browser. |

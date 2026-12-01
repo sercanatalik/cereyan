@@ -2937,6 +2937,7 @@ Work handed to an engine.
 | `kind` | string | no | `run`, `hooks`, or `bulk_complete`. |
 | `lease` | integer (int64) | no | The hand-off this execution belongs to. The engine sends it back as `X-Cereyan-Lease` on reports, heartbeats and transitions; an older lease is refused, so a run rerun elsewhere is not also finished here. |
 | `lineage` | string | no | The external id of the run that started this logical attempt; every task call's effect key derives from it. |
+| `module` | string | no | The flow's module. A project-scoped engine imports it before the run or job; an engine started for one module already has it. |
 | `options` | object | yes |  |
 | `parameters` | object | yes |  |
 | `pass` | integer (int64) | no | Which execution of the run's body this is: 0 the first time, the next after a resume. The engine counts its own retries up from here and reports it with every task run it creates. |

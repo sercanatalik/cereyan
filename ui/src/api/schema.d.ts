@@ -3726,6 +3726,11 @@ export interface components {
              *     task call's effect key derives from it.
              */
             lineage?: string;
+            /**
+             * @description The flow's module. A project-scoped engine imports it before the run or
+             *     job; an engine started for one module already has it.
+             */
+            module?: string;
             options: Record<string, never>;
             parameters: Record<string, never>;
             /**

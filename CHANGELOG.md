@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Engines that serve a whole project.** `[server] engine_scope = "project"` (or `--engine-scope project`) lets one engine serve every module of its directory, importing each module before its first run and keeping it. The number of warm engines then follows how many runs execute at once rather than how many flow files there are: nine small modules run in turn keep one engine of about 31 MB instead of nine, and a module's first run starts in about 1 ms instead of about 37 ms. A module that fails to import fails its own runs and the engine keeps serving the others; an edit to any module retires the project's engines. The default stays `"module"`, unchanged. The work an engine receives now names the run's `module`. Workers need this release to run project-scoped engines. [Engines that serve a whole project](https://sercanatalik.github.io/cereyan/concepts/engines-and-home/#engines-that-serve-a-whole-project)
 - **Engines start lighter.** `http.client`, `urllib.request` (with the `email` parser behind them) and `asyncio` are now imported when a flow first needs them, not when an engine starts. On an Apple silicon laptop a module's first run starts in about 37 ms instead of 42 ms, and an idle engine holds about 31 MB instead of 34 MB. No public name or behaviour changes.
 
 ## 3.4.3 (2026-12-01)

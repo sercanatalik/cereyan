@@ -319,3 +319,22 @@ def test_a_multi_module_project_on_defaults_is_not_warned_about(run_cli, write_m
         directory = write_module("plain", _module(f"r{i}", f"h{i}"), filename=f"m{i}.py").parent
     report = report_of(run_cli("check", str(directory), "--json", "--strict"))
     assert not [f for f in report["findings"] if f["kind"] == "engines"], report["findings"]
+
+
+def test_project_scope_counts_one_engine_per_directory(run_cli, write_module):
+    for i in range(3):
+        directory = write_module("shared", _module(f"s{i}", f"k{i}"), filename=f"m{i}.py").parent
+    # Three modules on two warm engines is a warning in module scope, and
+    # nothing to warn about when one engine serves the whole directory.
+    (directory / "cereyan.toml").write_text('[server]\nwarm_engines = 2\nengine_scope = "project"\n')
+    report = report_of(run_cli("check", str(directory), "--json", "--strict"))
+    assert not [f for f in report["findings"] if f["kind"] in ("engines", "config")], report["findings"]
+
+
+def test_an_unknown_engine_scope_is_an_error(run_cli, write_module):
+    directory = write_module("badscope", _module("b0", "z0"), filename="m0.py").parent
+    (directory / "cereyan.toml").write_text('[server]\nengine_scope = "projects"\n')
+    report = report_of(run_cli("check", str(directory), "--json"))
+    [finding] = [f for f in report["findings"] if f["kind"] == "engines"]
+    assert finding["level"] == "error"
+    assert "'module'" in finding["message"] and "'project'" in finding["message"]

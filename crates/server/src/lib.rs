@@ -67,6 +67,10 @@ pub struct ServeConfig {
     /// is warned about at startup. 0 when unknown.
     #[serde(default)]
     pub module_count: usize,
+    /// What a warm engine serves: one module (the default) or every module of
+    /// its source directory (`[server] engine_scope = "project"`).
+    #[serde(default)]
+    pub engine_scope: EngineScope,
     #[serde(default = "default_grace")]
     pub cancel_grace_secs: u64,
     #[serde(default = "default_heartbeat")]
@@ -248,6 +252,16 @@ fn default_port() -> u16 {
 fn default_python() -> String {
     "python3".into()
 }
+/// What a warm engine serves: `module` keys engines by module, `project` by
+/// source directory, so one engine runs flows of every module there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EngineScope {
+    #[default]
+    Module,
+    Project,
+}
+
 fn default_max_engines() -> usize {
     1
 }

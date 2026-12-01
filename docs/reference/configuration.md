@@ -13,6 +13,7 @@ token = "change-me"           # optional: require Authorization: Bearer on the A
 socket = "/tmp/cereyan.sock"  # optional: also listen on a Unix socket (Unix only)
 max_engines = 8
 warm_engines = 12             # optional: default one per module, at most twice the CPUs
+engine_scope = "module"       # optional: "project" lets one engine serve every module
 engine_max_runs = 100
 cancel_grace_secs = 10
 open_browser = true
@@ -63,7 +64,8 @@ title = "Data Platform"   # optional: shown in the top bar and the browser tab
 | `metrics_public` | boolean | `false` | Serve `GET /api/metrics` without a token, as `/api/health`. The host and origin checks still apply. |
 | `public_url` | string | unset | The address people reach the UI at, such as `https://cereyan.example.com`; the base of `{{ run.url }}` in rule templates and webhook presets. Unset, the server's own address is used. |
 | `max_engines` | integer | 1 | Processors: runs that may execute at once, at most the CPU count. The Queue page writes it. |
-| `warm_engines` | integer | one per module, at most twice the CPUs | Engine processes kept warm, idle or busy; never fewer than `max_engines`. The Queue page writes it. |
+| `warm_engines` | integer | one per module, at most twice the CPUs | Engine processes kept warm, idle or busy; never fewer than `max_engines`. The Queue page writes it. In project scope the default counts each directory once. |
+| `engine_scope` | string | `"module"` | What a warm engine serves: `"module"`, one flow module, or `"project"`, every module of its directory, imported before each module's first run. `--engine-scope` overrides it. See [Engines that serve a whole project](../concepts/engines-and-home.md#engines-that-serve-a-whole-project). |
 | `engine_max_runs` | integer | `100` | Runs an engine executes before it is recycled. |
 | `cancel_grace_secs` | integer | `10` | Seconds between SIGTERM and SIGKILL when cancelling a run. |
 | `open_browser` | boolean | `true` | Open the UI when the server starts. |

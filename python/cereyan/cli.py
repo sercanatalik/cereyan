@@ -43,6 +43,7 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--host", help="bind address (also CEREYAN_HOST or [server] host; default 127.0.0.1)")
     serve.add_argument("--port", type=int, help="TCP port (also CEREYAN_PORT or [server] port; default 4200, 0 picks a free port)")
     serve.add_argument("--max-engines", type=int, help="processors: runs that may execute at once (default 1, at most the CPU count; also [server] max_engines)")
+    serve.add_argument("--engine-scope", choices=["module", "project"], help="what a warm engine serves: one flow module (default) or every module of its directory (also [server] engine_scope)")
     serve.add_argument("--warm-engines", type=int, help="engine processes kept warm, idle or busy (default one per flow module, at most twice the CPU count; also [server] warm_engines)")
     serve.add_argument("--engine-max-runs", type=int, help="recycle an engine after this many runs (also [server] engine_max_runs)")
     serve.add_argument("--no-open", action="store_true", help="do not open the browser")
@@ -271,6 +272,7 @@ def cmd_serve(args) -> int:
             port=args.port,
             max_engines=args.max_engines,
             warm_engines=args.warm_engines,
+            engine_scope=args.engine_scope,
             engine_max_runs=args.engine_max_runs,
             open_browser=False if args.no_open else None,
             crash_retries=args.crash_retries,

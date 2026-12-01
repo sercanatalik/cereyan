@@ -263,6 +263,7 @@ async fn build_work_item(state: &Arc<AppState>, run_id: i64) -> ApiResult<Option
         external_id: run.external_id.to_string(),
         project: flow.project,
         flow: flow.name,
+        module: flow.module,
         parameters: serde_json::Value::Object(run.parameters.clone()),
         options: serde_json::Value::Object(flow.options.clone()),
         cancel_requested: state
@@ -315,6 +316,7 @@ async fn build_job_item(
             .unwrap_or_default(),
         project: flow.project,
         flow: flow.name,
+        module: flow.module,
         parameters: run
             .as_ref()
             .map(|r| serde_json::Value::Object(r.parameters.clone()))

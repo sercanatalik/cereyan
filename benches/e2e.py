@@ -53,8 +53,11 @@ TARGETS_MS = {
     "footprint_engines_9_modules": None,
     "engine_rss_mb": None,
     "engine_cold_start_ms": None,
+    # The same nine modules with engine_scope = "project": one engine serves them.
+    "footprint_engines_9_modules_project": None,
+    "engine_cold_start_ms_project": None,
 }
-UNITS = {"footprint_engines_9_modules": "", "engine_rss_mb": " MB"}
+UNITS = {"footprint_engines_9_modules": "", "footprint_engines_9_modules_project": "", "engine_rss_mb": " MB"}
 FLOORS = {"task_transitions_per_s": 20_000.0, "log_lines_per_s": 100_000.0}
 
 PIPELINE = '''
@@ -302,9 +305,10 @@ def engine_memory_mb(pid: int) -> float | None:
         return None
 
 
-def bench_footprint() -> dict:
+def bench_footprint(scope: str = "module") -> dict:
     """Nine modules on four processors, each run once in turn: the engines the
-    server then keeps, their memory, and the cold start of each module's first run."""
+    server then keeps, their memory, and the cold start of each module's first run.
+    In project scope the keys carry a ``_project`` suffix and memory is not read."""
     home = tempfile.mkdtemp(prefix="cereyan-footprint-")
     proj = os.path.join(home, "lane")
     os.makedirs(proj)
@@ -312,7 +316,7 @@ def bench_footprint() -> dict:
     for i, name in enumerate(names):
         with open(os.path.join(proj, f"{name}.py"), "w") as fh:
             fh.write(CHURN_MODULE.format(project=f"p{i}", name=name))
-    srv = Server(home, proj, args=["--max-engines", "4"])
+    srv = Server(home, proj, args=["--max-engines", "4", "--engine-scope", scope])
     try:
         url = srv.url
         flows = {f["name"]: f for f in api(url, "/api/flows")}
@@ -332,6 +336,12 @@ def bench_footprint() -> dict:
         memory = [m for m in (engine_memory_mb(e["pid"]) for e in engines if e.get("pid")) if m is not None]
     finally:
         srv.stop()
+    if scope == "project":
+        # Only the first run starts an engine; the rest import a module into it.
+        return {
+            "footprint_engines_9_modules_project": float(len(engines)),
+            "engine_cold_start_ms_project": sorted(cold)[len(cold) // 2],
+        }
     results = {
         "footprint_engines_9_modules": float(len(engines)),
         "engine_cold_start_ms": sorted(cold)[len(cold) // 2],
@@ -356,6 +366,7 @@ def main() -> int:
     results = bench(args.quick)
     results.update(bench_churn())
     results.update(bench_footprint())
+    results.update(bench_footprint("project"))
     baseline = json.load(open(BASELINE)) if os.path.exists(BASELINE) else {}
     if not baseline and not args.update_baseline:
         print(f"no baseline for {PLATFORM} ({BASELINE}); checking targets only", file=sys.stderr)

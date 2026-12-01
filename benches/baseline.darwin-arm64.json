@@ -10,5 +10,7 @@
   "schedule_drift_ms": 18.072,
   "footprint_engines_9_modules": 9.0,
   "engine_cold_start_ms": 36.75,
-  "engine_rss_mb": 30.58
+  "engine_rss_mb": 30.58,
+  "footprint_engines_9_modules_project": 1.0,
+  "engine_cold_start_ms_project": 1.402
 }

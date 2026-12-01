@@ -155,7 +155,7 @@ def check_directory(directory: str, now: datetime | str | None = None) -> dict[s
     """
     from . import engine
     from .config import load_project_config
-    from .serve import discover_modules, engine_module_count, host_features, import_modules
+    from .serve import ENGINE_SCOPES, discover_modules, engine_module_count, host_features, import_modules
 
     directory = os.path.abspath(directory)
     if not os.path.isdir(directory):
@@ -193,8 +193,16 @@ def check_directory(directory: str, now: datetime | str | None = None) -> dict[s
 
     # Every module needs a warm engine of its own; fewer warm engines than
     # modules means engines are stopped and started to make room for each other.
-    engine_modules = engine_module_count(flows)
     server_table = load_project_config(directory).get("server") or {}
+    scope = server_table.get("engine_scope", "module")
+    if scope not in ENGINE_SCOPES:
+        findings.append(_finding(
+            "error", "engines",
+            f"[server] engine_scope is {scope!r}; it must be 'module' (one engine per flow module) or 'project' "
+            "(an engine serves every module of its directory)",
+        ))
+        scope = "module"
+    engine_modules = engine_module_count(flows, scope)
     processors = _positive_int(server_table.get("max_engines"), 1)
     configured = _positive_int(server_table.get("warm_engines"), None)
     cpus = _cpu_count()

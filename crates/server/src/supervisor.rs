@@ -16,7 +16,7 @@ use tokio::sync::{watch, Notify};
 
 use crate::process;
 use crate::state::AppState;
-use crate::ServeConfig;
+use crate::{EngineScope, ServeConfig};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct EngineKey {
@@ -67,6 +67,14 @@ impl Location {
 }
 
 impl EngineKey {
+    /// The module of a project-scoped engine: it serves every module of its
+    /// source directory, importing each when it is first given a run of it.
+    pub const PROJECT: &'static str = "*";
+
+    pub fn is_project(&self) -> bool {
+        self.module == Self::PROJECT
+    }
+
     /// The same code wherever it sits: module, isolation and niceness, not the
     /// directory, which differs between a worker's checkout and the server's.
     pub fn same_code(&self, other: &EngineKey) -> bool {
@@ -1179,6 +1187,11 @@ pub struct Supervisor {
     /// Whether `returned` holds anything, so a poll with nothing to report
     /// takes no extra lock.
     has_returned: std::sync::atomic::AtomicBool,
+    /// What a warm engine serves: one module, or a whole source directory.
+    pub scope: EngineScope,
+    /// In project scope, the modules seen in runs queued for each source
+    /// directory: a project engine is stale when the newest of them changes.
+    project_modules: Mutex<HashMap<String, std::collections::BTreeSet<String>>>,
 }
 
 /// How long a module's mtime is trusted before it is read again: an edit is
@@ -1196,6 +1209,10 @@ pub struct WorkItem {
     pub external_id: String,
     pub project: String,
     pub flow: String,
+    /// The flow's module. A project-scoped engine imports it before the run or
+    /// job; an engine started for one module already has it.
+    #[serde(default)]
+    pub module: String,
     #[schema(value_type = Object)]
     pub parameters: serde_json::Value,
     #[schema(value_type = Object)]
@@ -1291,7 +1308,26 @@ impl Supervisor {
             retire_grace: RETIRE_GRACE,
             returned: Mutex::new(Vec::new()),
             has_returned: std::sync::atomic::AtomicBool::new(false),
+            scope: config.engine_scope,
+            project_modules: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The key an engine of this scope serves `key` with. In project scope a
+    /// non-isolated key becomes its directory's project key, and its module is
+    /// remembered for staleness. Applied where runs and jobs enter the pool,
+    /// never to the key an engine reports: that is the key it was started with.
+    pub fn scoped(&self, mut key: EngineKey) -> EngineKey {
+        if self.scope == EngineScope::Project && !key.isolated && !key.is_project() {
+            let module = std::mem::replace(&mut key.module, EngineKey::PROJECT.to_string());
+            self.project_modules
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(key.source_dir.clone())
+                .or_default()
+                .insert(module);
+        }
+        key
     }
 
     fn note_returned(&self, run_id: i64, engine_id: &str) {
@@ -1420,12 +1456,37 @@ impl Supervisor {
             }
         }
         // The stat runs with no lock held.
-        let mtime = key.module_mtime();
+        let mtime = if key.is_project() {
+            self.project_mtime(key)
+        } else {
+            key.module_mtime()
+        };
         self.mtimes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(key.clone(), (Instant::now(), mtime));
         mtime
+    }
+
+    /// The newest mtime among the modules seen for a project key's directory.
+    fn project_mtime(&self, key: &EngineKey) -> Option<SystemTime> {
+        let modules: Vec<String> = self
+            .project_modules
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key.source_dir)
+            .map(|m| m.iter().cloned().collect())
+            .unwrap_or_default();
+        modules
+            .into_iter()
+            .filter_map(|module| {
+                EngineKey {
+                    module,
+                    ..key.clone()
+                }
+                .module_mtime()
+            })
+            .max()
     }
 
     /// Processors in force: how many runs that hold a processor may execute at once.
@@ -1776,7 +1837,8 @@ impl Supervisor {
         inner.workers.get(&worker_id).map(|s| s.name.clone())
     }
 
-    pub fn enqueue(&self, item: QueuedRun) {
+    pub fn enqueue(&self, mut item: QueuedRun) {
+        item.key = self.scoped(item.key);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.push(item);
         drop(inner);
@@ -1785,6 +1847,13 @@ impl Supervisor {
 
     /// Queue many runs at once (backfills), notifying waiters once.
     pub fn enqueue_many(&self, items: Vec<QueuedRun>) {
+        let items: Vec<QueuedRun> = items
+            .into_iter()
+            .map(|mut item| {
+                item.key = self.scoped(item.key);
+                item
+            })
+            .collect();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         // The held runs once, not a scan of the engines per item.
         let held: std::collections::HashSet<i64> = inner
@@ -1804,6 +1873,7 @@ impl Supervisor {
 
     /// Convenience for callers that only know the run and key.
     pub fn enqueue_job(&self, key: EngineKey, payload: serde_json::Value) {
+        let key = self.scoped(key);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.jobs.push_back(QueuedJob { key, payload });
         drop(inner);
@@ -2019,6 +2089,7 @@ impl Supervisor {
     /// Track an engine that a previous server started. `holds_processor`
     /// comes from the run's flow, so a run that holds none keeps not counting.
     pub fn adopt(&self, run: &Run, key: EngineKey, holds_processor: bool, needs: &[(String, f64)]) {
+        let key = self.scoped(key);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         // Lock order: `inner`, then `resources`. Taken unconditionally, like a
         // lease already granted: the run is executing whatever the totals say.
@@ -2633,6 +2704,12 @@ impl Supervisor {
         }
         engine.run_since = None;
         engine.drained_at = None;
+        // A project engine starts with no baseline (its key names no file):
+        // the first poll takes it, and modules it imports later are imported
+        // as they are then.
+        if engine.module_mtime.is_none() && key.is_project() && location == Location::Local {
+            engine.module_mtime = mtime;
+        }
         let stale = match (engine.module_mtime, mtime) {
             (Some(a), Some(b)) => a != b,
             _ => false,
@@ -6173,5 +6250,124 @@ mod warm_engine_tests {
         let inner = s.inner.lock().unwrap();
         assert!(!inner.engines["hooks"].on_job);
         assert_eq!(inner.eviction_victim(&key("b")).as_deref(), Some("hooks"));
+    }
+}
+
+#[cfg(test)]
+mod project_scope_tests {
+    use super::*;
+
+    fn sup(scope: &str) -> Supervisor {
+        let config: ServeConfig = serde_json::from_value(json!({
+            "home": std::env::temp_dir(),
+            "max_engines": 1,
+            "warm_engines": 4,
+            "engine_scope": scope,
+        }))
+        .unwrap();
+        Supervisor::new(&config)
+    }
+
+    fn key(dir: &str, module: &str) -> EngineKey {
+        EngineKey {
+            source_dir: dir.into(),
+            module: module.into(),
+            isolated: false,
+            nice: 0,
+        }
+    }
+
+    fn queued(run_id: i64, key: EngineKey) -> QueuedRun {
+        QueuedRun {
+            run_id,
+            key,
+            priority: 0,
+            order: run_id,
+            needs: Vec::new(),
+            not_before: None,
+            flow_id: run_id,
+            remote_ok: false,
+            prefer_worker: None,
+            prefer_until: 0,
+            holds_processor: true,
+        }
+    }
+
+    fn engine(s: &Supervisor, id: &str, key: EngineKey) {
+        let mut e = Engine::new(id.into(), key, None, None, false);
+        e.polled = true;
+        s.inner.lock().unwrap().engines.insert(id.into(), e);
+    }
+
+    fn taken(d: WorkDecision) -> Option<i64> {
+        match d {
+            WorkDecision::Run(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn one_project_engine_takes_runs_of_every_module() {
+        let s = sup("project");
+        let project = key("/lane", EngineKey::PROJECT);
+        engine(&s, "p", project.clone());
+        s.enqueue(queued(1, key("/lane", "a")));
+        s.enqueue(queued(2, key("/lane", "b")));
+        assert_eq!(taken(s.take_work("p", 1, &project, "")), Some(1));
+        s.run_finished(1);
+        assert_eq!(taken(s.take_work("p", 1, &project, "")), Some(2));
+    }
+
+    #[test]
+    fn in_module_scope_an_engine_takes_only_its_module() {
+        let s = sup("module");
+        let a = key("/lane", "a");
+        engine(&s, "a", a.clone());
+        s.enqueue(queued(1, key("/lane", "b")));
+        s.enqueue(queued(2, a.clone()));
+        // The run first in line is b's; a fresh engine takes its own instead.
+        assert_eq!(taken(s.take_work("a", 1, &a, "")), Some(2));
+        assert!(s.queued(1), "b's run waits for an engine of b");
+    }
+
+    #[test]
+    fn isolated_runs_keep_their_module_key() {
+        let s = sup("project");
+        let mut k = key("/lane", "a");
+        k.isolated = true;
+        assert_eq!(s.scoped(k.clone()), k);
+        assert_eq!(s.scoped(key("/lane", "a")).module, EngineKey::PROJECT);
+    }
+
+    #[test]
+    fn an_edited_module_retires_the_project_engine() {
+        let dir =
+            std::env::temp_dir().join(format!("cereyan-project-stale-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mod_a.py");
+        std::fs::write(&path, "x = 1\n").unwrap();
+        std::fs::write(dir.join("mod_b.py"), "y = 1\n").unwrap();
+        let d = dir.display().to_string();
+        let s = sup("project");
+        let project = key(&d, EngineKey::PROJECT);
+        s.enqueue(queued(1, key(&d, "mod_a")));
+        s.enqueue(queued(2, key(&d, "mod_b")));
+        engine(&s, "p", project.clone());
+        // The first poll takes the baseline and a run.
+        assert_eq!(taken(s.take_work("p", 1, &project, "")), Some(1));
+        s.run_finished(1);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(60))
+            .unwrap();
+        s.mtimes.lock().unwrap().clear();
+        let decision = s.take_work("p", 1, &project, "");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(
+            decision,
+            WorkDecision::Exit(ExitReason::StaleModule)
+        ));
     }
 }

@@ -126,7 +126,26 @@ def execute_job(client: _core.Client, work: dict, module) -> None:
         return
 
 
-def execute_work(client: _core.Client, work: dict, module) -> None:
+PROJECT = "*"
+
+
+def _import_for(work: dict) -> str | None:
+    """Import a work item's module in a project-scoped engine, once: later runs
+    find it in ``sys.modules``. Returns the traceback when it does not import;
+    Python leaves a failed module out, so the next run of it tries again."""
+    name = work.get("module") or ""
+    if not name:
+        return "the server named no module for this run; it needs a server of the same release"
+    try:
+        importlib.import_module(name)
+    except BaseException as exc:  # noqa: BLE001 - a module's import error fails its run, not the engine
+        if isinstance(exc, KeyboardInterrupt):
+            raise
+        return f"module {name} failed to import:\n{traceback.format_exc()}"
+    return None
+
+
+def execute_work(client: _core.Client, work: dict, module, import_error: str | None = None) -> None:
     if work.get("kind", "run") != "run":
         execute_job(client, work, module)
         return
@@ -136,8 +155,9 @@ def execute_work(client: _core.Client, work: dict, module) -> None:
     if (work.get("options") or {}).get("agent"):
         flow, missing = _agent_flow(client, work)
     else:
-        flow = _find_flow(work["project"], work["flow"])
-        missing = f"flow {work['project']}/{work['flow']} is not defined in module {module.__name__}"
+        flow = None if import_error else _find_flow(work["project"], work["flow"])
+        where = module.__name__ if module is not None else work.get("module") or "?"
+        missing = import_error or f"flow {work['project']}/{work['flow']} is not defined in module {where}"
     try:
         if flow is None:
             backend.transition_run("Pending")
@@ -200,21 +220,28 @@ def main(argv: list[str] | None = None) -> int:
         except OSError as exc:  # noqa: PERF203
             print(f"cereyan engine: could not lower priority: {exc}", file=sys.stderr)
     suppress_top_level_runs(True, "engine child")
-    try:
-        # Imported once, outside the work loop below, so module-level state — an
-        # HTTP client and its connection pool, a warmed cache — is shared by every
-        # run this engine serves. docs/guides/fetch-from-an-api.md tells readers to
-        # rely on that, and tests/test_module_state_reuse.py pins it. Moving this
-        # into the loop changes a documented guarantee, not just a detail.
-        module = importlib.import_module(args.module)
-    except BaseException:
-        tb = traceback.format_exc()
-        print(f"cereyan engine: failed to import {args.module}:\n{tb}", file=sys.stderr)
+    # `--module *`: a project-scoped engine serves every module of its source
+    # directory, importing each before the first run or job of it.
+    project = args.module == PROJECT
+    module = None
+    if not project:
         try:
-            client.report_failed(source_dir, args.module, isolated, tb, nice)
-        finally:
-            client.close()
-        return 1
+            # Imported once, outside the work loop below, so module-level state — an
+            # HTTP client and its connection pool, a warmed cache — is shared by every
+            # run this engine serves. docs/guides/fetch-from-an-api.md tells readers to
+            # rely on that, and tests/test_module_state_reuse.py pins it. Moving this
+            # into the loop changes a documented guarantee, not just a detail. A
+            # project-scoped engine keeps it: each module is imported once, before
+            # its first run, and stays imported (_import_for).
+            module = importlib.import_module(args.module)
+        except BaseException:
+            tb = traceback.format_exc()
+            print(f"cereyan engine: failed to import {args.module}:\n{tb}", file=sys.stderr)
+            try:
+                client.report_failed(source_dir, args.module, isolated, tb, nice)
+            finally:
+                client.close()
+            return 1
 
     pid = os.getpid()
     code = 0
@@ -236,7 +263,13 @@ def main(argv: list[str] | None = None) -> int:
             work = response.get("run")
             if not work:
                 continue
-            execute_work(client, work, module)
+            if project:
+                error = _import_for(work)
+                if error:
+                    print(f"cereyan engine: {error}", file=sys.stderr)
+                execute_work(client, work, None, error)
+            else:
+                execute_work(client, work, module)
             if isolated:
                 break
     except KeyboardInterrupt:

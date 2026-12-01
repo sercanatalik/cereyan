@@ -508,15 +508,21 @@ def choose_authenticator(authenticators: list, enabled: bool, failed_modules: li
     return authenticators[0]
 
 
-def engine_module_count(flows) -> int:
-    """Distinct modules among ``flows`` that keep a warm engine: an isolated
-    flow starts a fresh engine for every run, so it is left out."""
+ENGINE_SCOPES = ("module", "project")
+
+
+def engine_module_count(flows, scope: str = "module") -> int:
+    """Distinct engine keys among ``flows`` that keep a warm engine: one per
+    module, or one per source directory in project scope. An isolated flow
+    starts a fresh engine for every run, so it is left out."""
+    if scope == "project":
+        return len({f.source_dir for f in flows if not f.isolated})
     return len({(f.source_dir, f.module) for f in flows if not f.isolated})
 
 
 def serve(directory: str | None = None, *, host: str | None = None, port: int | None = None,
           max_engines: int | None = None, engine_max_runs: int | None = None, open_browser: bool | None = None,
-          warm_engines: int | None = None,
+          warm_engines: int | None = None, engine_scope: str | None = None,
           discover: bool = True, quiet: bool = False, ready=None, crash_retries: int | None = None,
           token: str | None = None, socket: str | None = None, app_host: str | None = None,
           app_port: int | None = None, app_token: str | None = None, app_socket: str | None = None,
@@ -632,6 +638,12 @@ def serve(directory: str | None = None, *, host: str | None = None, port: int | 
         (warm_engines or None, "flag", "--warm-engines or app.serve(warm_engines=)"),
         (settings.get("warm_engines") or None, "toml", "[server] warm_engines"),
     ), None)
+    scope, sources["server.engine_scope"] = _first((
+        (engine_scope or None, "flag", "--engine-scope or app.serve(engine_scope=)"),
+        (settings.get("engine_scope") or None, "toml", "[server] engine_scope"),
+    ), "module")
+    if scope not in ENGINE_SCOPES:
+        raise CereyanError(f"engine_scope must be 'module' or 'project', not {scope!r}")
     engine_runs, sources["server.engine_max_runs"] = _first((
         (engine_max_runs or None, "flag", "--engine-max-runs or app.serve(engine_max_runs=)"),
         (settings.get("engine_max_runs") or None, "toml", "[server] engine_max_runs"),
@@ -655,7 +667,8 @@ def serve(directory: str | None = None, *, host: str | None = None, port: int | 
         "warm_engines": int(warm) if warm is not None else None,
         "engine_max_runs": int(engine_runs),
         # Each module needs its own engine; the server warns when the pool is smaller.
-        "module_count": engine_module_count(flows),
+        "module_count": engine_module_count(flows, scope),
+        "engine_scope": scope,
         "cancel_grace_secs": int(settings.get("cancel_grace_secs", 10)),
         "custom_routes": dispatcher.specs(),
         "live_flows": live_ids,
