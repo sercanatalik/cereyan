@@ -23,7 +23,7 @@ const JOINING_HORIZON_SECS: i64 = 3600;
 pub struct Processors {
     /// Engines that may run at once.
     pub count: usize,
-    /// The most `count` may be: this machine's CPU count.
+    /// This machine's CPU count; `count` above it is allowed, with a warning.
     pub cap: usize,
     /// Where `count` came from: `flag`, `toml`, `settings`, or `default`.
     pub source: String,

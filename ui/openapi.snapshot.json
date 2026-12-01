@@ -2882,7 +2882,7 @@
             "type": "integer"
           },
           "cap": {
-            "description": "The most `count` may be: this machine's CPU count.",
+            "description": "This machine's CPU count; `count` above it is allowed, with a warning.",
             "minimum": 0,
             "type": "integer"
           },
@@ -4997,7 +4997,7 @@
             "type": "string"
           },
           "cpu_cap": {
-            "description": "The most `max_engines` may be: this machine's CPU count.",
+            "description": "This machine's CPU count; `max_engines` above it is allowed, with a warning.",
             "minimum": 0,
             "type": "integer"
           },

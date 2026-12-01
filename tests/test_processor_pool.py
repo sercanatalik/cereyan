@@ -144,17 +144,17 @@ def test_removing_a_warm_engine_drains_a_busy_one(isolated_home, pool_dir, tmp_p
         srv.stop()
 
 
-def test_the_count_is_capped_and_kept_across_a_restart(isolated_home, pool_dir):
+def test_the_count_may_exceed_the_cpus_and_is_kept_across_a_restart(isolated_home, pool_dir):
     srv = start(isolated_home, pool_dir, max_engines=None)
     try:
         cap = srv.client._request("GET", "/api/settings")["cpu_cap"]
         with pytest.raises(ApiError) as err:
-            patch(srv, cap + 1)
-        assert err.value.status == 422
-        with pytest.raises(ApiError):
             patch(srv, 0)
-        target = min(3, cap)
+        assert err.value.status == 422
+        # Above the CPU count is applied, not refused: runs that wait need no CPU.
+        target = cap + 1
         patch(srv, target)
+        assert srv.client._request("GET", "/api/settings")["max_engines"] == target
         assert f"max_engines = {target}" in (pool_dir / "cereyan.toml").read_text()
         assert srv.client._request("GET", "/api/settings")["max_engines_source"] == "settings"
     finally:

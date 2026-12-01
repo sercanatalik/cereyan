@@ -206,7 +206,14 @@ def check_directory(directory: str, now: datetime | str | None = None) -> dict[s
     processors = _positive_int(server_table.get("max_engines"), 1)
     configured = _positive_int(server_table.get("warm_engines"), None)
     cpus = _cpu_count()
-    warm = max(configured if configured is not None else min(engine_modules, 2 * cpus), min(processors, cpus), 1)
+    if processors > cpus:
+        findings.append(_finding(
+            "warning", "engines",
+            f"[server] max_engines is {processors}, above this machine's {cpus} CPUs: runs that compute will share CPUs. "
+            "That suits runs that mostly wait; for a flow that always waits, @flow(holds_processor=False) frees its "
+            "processor instead",
+        ))
+    warm = max(configured if configured is not None else min(engine_modules, 2 * cpus), processors, 1)
     if engine_modules > warm:
         where = ("[server] warm_engines in cereyan.toml" if configured is not None
                  else f"the default warm engines (one per module, at most twice this machine's {cpus} CPUs)")

@@ -2118,7 +2118,7 @@ Type: any.
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `busy` | integer | yes | The server's runs (and jobs) holding a processor now. |
-| `cap` | integer | yes | The most `count` may be: this machine's CPU count. |
+| `cap` | integer | yes | This machine's CPU count; `count` above it is allowed, with a warning. |
 | `count` | integer | yes | Engines that may run at once. |
 | `hosts` | [`HostTotals`](#hosttotals)[] | yes | Processors per host: the server first, then each worker. |
 | `items` | [`EngineView`](#engineview)[] | yes |  |
@@ -2604,7 +2604,7 @@ A stored schedule row: the schedule itself plus policy and bookkeeping.
 | `backup_keep` | integer (int64) | yes | Scheduled copies kept. |
 | `backups` | integer | yes | `db-*.sqlite` copies under the backup directory. |
 | `catchup_default` | string | yes |  |
-| `cpu_cap` | integer | yes | The most `max_engines` may be: this machine's CPU count. |
+| `cpu_cap` | integer | yes | This machine's CPU count; `max_engines` above it is allowed, with a warning. |
 | `crash_retries_default` | integer (int64) | yes |  |
 | `custom_routes` | [`RouteSpec`](#routespec)[] | yes |  |
 | `database_bytes` | integer (int64) | yes |  |

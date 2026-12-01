@@ -30,7 +30,7 @@ pub struct Settings {
     pub max_engines: usize,
     /// Where `max_engines` came from: `flag`, `toml`, `settings`, or `default`.
     pub max_engines_source: String,
-    /// The most `max_engines` may be: this machine's CPU count.
+    /// This machine's CPU count; `max_engines` above it is allowed, with a warning.
     pub cpu_cap: usize,
     /// Engine processes kept warm, idle or busy; at least `max_engines`.
     pub warm_engines: usize,
@@ -330,13 +330,12 @@ pub async fn patch_settings(
         Some(raw) => Some(crate::ui::normalize_title(Some(raw)).map_err(ApiError::Unprocessable)?),
         None => None,
     };
-    let cap = state.supervisor.cpu_cap;
-    if let Some(n) = body.max_engines {
-        if n < 1 || n as usize > cap {
-            return Err(ApiError::Unprocessable(format!(
-                "max_engines must be between 1 and {cap}, this machine's CPU count"
-            )));
-        }
+    // Above the CPU count is allowed: runs that wait need no CPU of their own.
+    // The server says so in its log, and the Queue page shows it.
+    if body.max_engines.is_some_and(|n| n < 1) {
+        return Err(ApiError::Unprocessable(
+            "max_engines must be at least 1".into(),
+        ));
     }
     if body.warm_engines.is_some_and(|n| n < 1) {
         return Err(ApiError::Unprocessable(
@@ -410,6 +409,11 @@ pub async fn patch_settings(
     }
     if let Some(n) = body.max_engines {
         state.supervisor.set_max_engines(n as usize);
+        if let Some(warning) =
+            crate::supervisor::processors_warning(n as usize, state.supervisor.cpu_cap)
+        {
+            eprintln!("{warning}");
+        }
         state.supervisor.ensure_capacity(&state);
         let _ = state.store.kv_set("settings.max_engines", &n.to_string());
         state.mark_edited("server.max_engines");

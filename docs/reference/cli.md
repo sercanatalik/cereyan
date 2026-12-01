@@ -47,7 +47,7 @@ cereyan serve [-h] [--host HOST] [--port PORT] [--max-engines MAX_ENGINES] [--en
 |---|---|
 | `--host` `HOST` | bind address (also CEREYAN_HOST or [server] host; default 127.0.0.1). |
 | `--port` `PORT` | TCP port (also CEREYAN_PORT or [server] port; default 4200, 0 picks a free port). |
-| `--max-engines` `MAX_ENGINES` | processors: runs that may execute at once (default 1, at most the CPU count; also [server] max_engines). |
+| `--max-engines` `MAX_ENGINES` | processors: runs that may execute at once (default 1; above the CPU count is allowed, with a warning; also [server] max_engines). |
 | `--engine-scope` `ENGINE_SCOPE` | what a warm engine serves: one flow module (default) or every module of its directory (also [server] engine_scope). |
 | `--warm-engines` `WARM_ENGINES` | engine processes kept warm, idle or busy (default one per flow module, at most twice the CPU count; also [server] warm_engines). |
 | `--engine-max-runs` `ENGINE_MAX_RUNS` | recycle an engine after this many runs (also [server] engine_max_runs). |

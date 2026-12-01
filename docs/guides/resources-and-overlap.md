@@ -128,7 +128,7 @@ def reprocess_history() -> None:
 
 ## Bound the pool
 
-`max_engines` in `[server]` or `--max-engines` caps the runs executing at once, machine-wide: the processors. The default is 1 and the most is the CPU count. `warm_engines` (or `--warm-engines`) caps the engine processes kept ready, idle or busy; it defaults to one per module, at most twice the CPU count. The Queue page changes both while the server runs.
+`max_engines` in `[server]` or `--max-engines` caps the runs executing at once, machine-wide: the processors. The default is 1; above the CPU count is allowed for runs that mostly wait, with a warning. `warm_engines` (or `--warm-engines`) caps the engine processes kept ready, idle or busy; it defaults to one per module, at most twice the CPU count. The Queue page changes both while the server runs.
 
 Each flow module needs an engine of its own, so warm engines fewer than the modules with work means engines are stopped and started to make room for each other. A flow that holds a run open and mostly waits, like a stream watcher, can be declared `@flow(holds_processor=False)` so it does not hold a processor. `cereyan serve` warns about this at startup and `cereyan check` reports it; `cereyan engines ls` and the metrics in [Engines and the home directory](../concepts/engines-and-home.md#watching-the-pool) show what the pool is doing.
 

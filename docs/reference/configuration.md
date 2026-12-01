@@ -63,7 +63,7 @@ title = "Data Platform"   # optional: shown in the top bar and the browser tab
 | `mcp_read_only` | boolean | `false` | List and allow only MCP tools that change nothing; every other tool call answers an error. The REST API and the UI are unaffected. |
 | `metrics_public` | boolean | `false` | Serve `GET /api/metrics` without a token, as `/api/health`. The host and origin checks still apply. |
 | `public_url` | string | unset | The address people reach the UI at, such as `https://cereyan.example.com`; the base of `{{ run.url }}` in rule templates and webhook presets. Unset, the server's own address is used. |
-| `max_engines` | integer | 1 | Processors: runs that may execute at once, at most the CPU count. The Queue page writes it. |
+| `max_engines` | integer | 1 | Processors: runs that may execute at once. Above the CPU count is allowed, with a warning, for runs that mostly wait. The Queue page writes it. |
 | `warm_engines` | integer | one per module, at most twice the CPUs | Engine processes kept warm, idle or busy; never fewer than `max_engines`. The Queue page writes it. In project scope the default counts each directory once. |
 | `engine_scope` | string | `"module"` | What a warm engine serves: `"module"`, one flow module, or `"project"`, every module of its directory, imported before each module's first run. `--engine-scope` overrides it. See [Engines that serve a whole project](../concepts/engines-and-home.md#engines-that-serve-a-whole-project). |
 | `engine_max_runs` | integer | `100` | Runs an engine executes before it is recycled. |

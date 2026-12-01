@@ -43,7 +43,7 @@ With a window of `None`, `disable_after=(3, None, 6 * 3600)` counts failures in 
 
 ## Engines
 
-The number of runs executing at once is also bounded by the engine pool: `max_engines` engine processes, called processors in the UI (default: 1, at most the CPU count, changeable on the Queue page while the server runs), each running one run at a time. A free processor takes the first run in line that can start; runs blocked by a resource or a cap are passed by the ones that can. Resources and caps decide *which* runs may proceed; the pool decides *how many*. See [Engines and the home directory](engines-and-home.md).
+The number of runs executing at once is also bounded by the engine pool: `max_engines` engine processes, called processors in the UI (default: 1, above the CPU count only with a warning, changeable on the Queue page while the server runs), each running one run at a time. A free processor takes the first run in line that can start; runs blocked by a resource or a cap are passed by the ones that can. Resources and caps decide *which* runs may proceed; the pool decides *how many*. See [Engines and the home directory](engines-and-home.md).
 
 ## Backfills
 

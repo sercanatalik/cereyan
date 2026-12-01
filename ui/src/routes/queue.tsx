@@ -244,16 +244,31 @@ function CapacityCard({ view }: { view: QueueView }) {
           >
             <Minus className="size-4" />
           </Button>
-          <div className="min-w-24 border-x px-3 text-center leading-9" data-testid="processor-count">
-            <span className="font-mono text-base font-medium">{count}</span>
+          <div
+            className="min-w-24 border-x px-3 text-center leading-9"
+            data-testid="processor-count"
+            title={
+              count > cap
+                ? "More processors than CPUs: runs that compute share CPUs; runs that wait do not mind"
+                : undefined
+            }
+          >
+            <span
+              className={cn(
+                "font-mono text-base font-medium",
+                count > cap && "text-amber-700 dark:text-amber-400",
+              )}
+            >
+              {count}
+            </span>
             <span className="text-muted-foreground"> / {cap} CPUs</span>
           </div>
           <Button
             variant="ghost"
             size="icon"
             className="rounded-none"
-            aria-label={count >= cap ? `Add a processor (at the ${cap} CPU cap)` : "Add a processor"}
-            disabled={count >= cap || resize.isPending}
+            aria-label={count >= cap ? `Add a processor (above the ${cap} CPUs)` : "Add a processor"}
+            disabled={resize.isPending}
             onClick={() => resize.mutate(count + 1)}
           >
             <Plus className="size-4" />

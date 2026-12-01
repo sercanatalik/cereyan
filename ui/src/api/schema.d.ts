@@ -2504,7 +2504,7 @@ export interface components {
         Processors: {
             /** @description The server's runs (and jobs) holding a processor now. */
             busy: number;
-            /** @description The most `count` may be: this machine's CPU count. */
+            /** @description This machine's CPU count; `count` above it is allowed, with a warning. */
             cap: number;
             /** @description Engines that may run at once. */
             count: number;
@@ -3230,7 +3230,7 @@ export interface components {
             /** @description `db-*.sqlite` copies under the backup directory. */
             backups: number;
             catchup_default: string;
-            /** @description The most `max_engines` may be: this machine's CPU count. */
+            /** @description This machine's CPU count; `max_engines` above it is allowed, with a warning. */
             cpu_cap: number;
             /** Format: int64 */
             crash_retries_default: number;

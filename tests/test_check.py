@@ -338,3 +338,17 @@ def test_an_unknown_engine_scope_is_an_error(run_cli, write_module):
     [finding] = [f for f in report["findings"] if f["kind"] == "engines"]
     assert finding["level"] == "error"
     assert "'module'" in finding["message"] and "'project'" in finding["message"]
+
+
+def test_processors_above_the_cpus_are_a_warning(write_module, isolated_home, monkeypatch):
+    from cereyan import check
+    from cereyan.check import check_directory
+
+    directory = write_module("busy", _module("c0", "w0"), filename="m0.py").parent
+    (directory / "cereyan.toml").write_text("[server]\nmax_engines = 8\nwarm_engines = 8\n")
+    monkeypatch.setattr(check, "_cpu_count", lambda: 4)
+    [finding] = [f for f in check_directory(str(directory))["findings"] if f["kind"] == "engines"]
+    assert finding["level"] == "warning"
+    assert "max_engines is 8, above this machine's 4 CPUs" in finding["message"]
+    monkeypatch.setattr(check, "_cpu_count", lambda: 8)
+    assert [f for f in check_directory(str(directory))["findings"] if f["kind"] == "engines"] == []

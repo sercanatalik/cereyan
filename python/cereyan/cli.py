@@ -42,7 +42,7 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("dir", nargs="?", help="directory to import flows from (default: current)")
     serve.add_argument("--host", help="bind address (also CEREYAN_HOST or [server] host; default 127.0.0.1)")
     serve.add_argument("--port", type=int, help="TCP port (also CEREYAN_PORT or [server] port; default 4200, 0 picks a free port)")
-    serve.add_argument("--max-engines", type=int, help="processors: runs that may execute at once (default 1, at most the CPU count; also [server] max_engines)")
+    serve.add_argument("--max-engines", type=int, help="processors: runs that may execute at once (default 1; above the CPU count is allowed, with a warning; also [server] max_engines)")
     serve.add_argument("--engine-scope", choices=["module", "project"], help="what a warm engine serves: one flow module (default) or every module of its directory (also [server] engine_scope)")
     serve.add_argument("--warm-engines", type=int, help="engine processes kept warm, idle or busy (default one per flow module, at most twice the CPU count; also [server] warm_engines)")
     serve.add_argument("--engine-max-runs", type=int, help="recycle an engine after this many runs (also [server] engine_max_runs)")

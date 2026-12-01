@@ -252,6 +252,19 @@ pub fn warm_memory_warning(configured: Option<usize>, cpu: usize) -> Option<Stri
 
 /// Warm engines in force: the configured value, else one per module capped at
 /// twice the CPU count; never fewer than the processors or 1.
+/// The warning for processors above the CPU count: runs that compute then
+/// share CPUs, while runs that wait (on a subprocess, the network, a database)
+/// are what the extra processors are for.
+pub fn processors_warning(processors: usize, cpu: usize) -> Option<String> {
+    (processors > cpu).then(|| {
+        format!(
+            "cereyan: max_engines {processors} is above this machine's {cpu} CPUs: runs that compute will \
+             share CPUs. That suits runs that mostly wait; for a flow that always waits, \
+             @flow(holds_processor=False) frees its processor instead"
+        )
+    })
+}
+
 pub fn resolve_warm_engines(
     configured: Option<usize>,
     module_count: usize,
@@ -1165,7 +1178,7 @@ pub struct Supervisor {
     token: Option<String>,
     /// Processors: runs that hold a processor and may execute at once.
     max_engines: AtomicUsize,
-    /// The most `max_engines` may be: the machine's CPU count.
+    /// The machine's CPU count: `max_engines` above it is warned about.
     pub cpu_cap: usize,
     /// Engine processes that may exist, idle or busy.
     warm_engines: AtomicUsize,
@@ -1270,13 +1283,10 @@ impl Supervisor {
             resources.insert_total(name, *total);
         }
         let cpu_cap = cpu_count();
-        if config.max_engines > cpu_cap {
-            eprintln!(
-                "cereyan: max_engines {} is above this machine's {cpu_cap} CPUs; using {cpu_cap}",
-                config.max_engines
-            );
+        let processors = config.max_engines.max(1);
+        if let Some(warning) = processors_warning(processors, cpu_cap) {
+            eprintln!("{warning}");
         }
-        let processors = config.max_engines.clamp(1, cpu_cap);
         let warm = resolve_warm_engines(
             config.warm_engines,
             config.module_count,
@@ -1516,9 +1526,10 @@ impl Supervisor {
     /// start engines up to `n`, cancelling drains first. Shrinking tells idle
     /// engines above `n` to exit and drains busy ones, youngest run first: a
     /// draining engine finishes its run and then exits, so no run is
-    /// interrupted. `n` is clamped to `1..=cpu_cap`; callers validate first.
+    /// interrupted. `n` is at least 1; it may exceed the CPU count, which the
+    /// caller warns about.
     pub fn set_max_engines(&self, n: usize) {
-        let n = n.clamp(1, self.cpu_cap);
+        let n = n.max(1);
         self.max_engines.store(n, Ordering::Relaxed);
         // Processors never exceed warm engines. Lowering processors stops no
         // engine: busy ones finish, and the processor gate holds new runs back.
@@ -3579,9 +3590,11 @@ mod tests {
     }
 
     #[test]
-    fn the_pool_is_capped_at_the_cpu_count() {
-        let s = sup(10_000);
-        assert_eq!(s.max_engines(), cpu_count());
+    fn the_pool_is_not_capped_at_the_cpu_count() {
+        // Processors above the CPUs are kept as configured, and warned about
+        // (processor_cap_tests); below one becomes one.
+        let s = sup(cpu_count() + 1);
+        assert_eq!(s.max_engines(), cpu_count() + 1);
         s.set_max_engines(0);
         assert_eq!(s.max_engines(), 1);
     }
@@ -6369,5 +6382,43 @@ mod project_scope_tests {
             decision,
             WorkDecision::Exit(ExitReason::StaleModule)
         ));
+    }
+}
+
+#[cfg(test)]
+mod processor_cap_tests {
+    use super::*;
+
+    fn sup(max: usize) -> Supervisor {
+        let config: ServeConfig =
+            serde_json::from_value(json!({"home": std::env::temp_dir(), "max_engines": max}))
+                .unwrap();
+        Supervisor::new(&config)
+    }
+
+    #[test]
+    fn processors_above_the_cpus_are_kept() {
+        let above = cpu_count() + 3;
+        let s = sup(above);
+        assert_eq!(s.max_engines(), above);
+        assert!(
+            s.warm_engines() >= above,
+            "warm engines never below processors"
+        );
+        s.set_max_engines(above + 1);
+        assert_eq!(s.max_engines(), above + 1);
+        s.set_max_engines(0);
+        assert_eq!(s.max_engines(), 1);
+    }
+
+    #[test]
+    fn the_warning_names_both_numbers_only_above_the_cpus() {
+        assert_eq!(processors_warning(4, 4), None);
+        let w = processors_warning(8, 4).unwrap();
+        assert!(
+            w.contains("max_engines 8")
+                && w.contains("4 CPUs")
+                && w.contains("holds_processor=False")
+        );
     }
 }

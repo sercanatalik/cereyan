@@ -229,13 +229,13 @@ test("adding a processor patches max_engines and remove is disabled at one", asy
   ).toEqual(["running", "available"]);
 });
 
-test("add is disabled at the CPU cap", async () => {
+test("add goes above the CPU count and says so", async () => {
   count = 8;
   mount("/queue");
   const card = await screen.findByTestId("processors-card");
   expect(
-    await within(card).findByRole("button", { name: "Add a processor (at the 8 CPU cap)" }),
-  ).toBeDisabled();
+    await within(card).findByRole("button", { name: "Add a processor (above the 8 CPUs)" }),
+  ).toBeEnabled();
 });
 
 test("a draining processor keeps its run on a tile of its own", async () => {
