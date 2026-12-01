@@ -4,7 +4,6 @@ and by engine children (reporter backend)."""
 
 from __future__ import annotations
 
-import asyncio
 import inspect
 import json
 import os
@@ -920,6 +919,7 @@ async def run_async_unit(
     units started together with `asyncio.gather` are numbered in the order they
     were called, whatever order they finish in, and a replay finds them again.
     """
+    import asyncio  # only async units need it; an engine starts without it
     run = context.current_run()
     if run is None or run.backend is None:
         raise CereyanError(f"unit {name!r} needs a run in progress")

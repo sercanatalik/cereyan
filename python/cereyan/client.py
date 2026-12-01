@@ -3,13 +3,10 @@ custom route handlers, and by the offline handoff. Standard library only."""
 
 from __future__ import annotations
 
-import http.client
 import json
 import os
 import socket
-import urllib.error
 import urllib.parse
-import urllib.request
 from typing import Any
 
 from . import _core
@@ -62,18 +59,37 @@ def resolve_client_token(token: str | None = None, info: dict | None = None) -> 
         return None
 
 
-class _UnixConnection(http.client.HTTPConnection):
-    """HTTP/1.1 over a Unix domain socket."""
+# `http.client` and `urllib.request` (and the `email` parser behind them) are
+# imported on the first request, not here: every engine imports this module at
+# start and most runs never make a request (tests/test_engine_import_cost.py).
 
-    def __init__(self, path: str, timeout: float) -> None:
-        super().__init__("localhost", timeout=timeout)
-        self._path = path
 
-    def connect(self) -> None:
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(self.timeout)
-        sock.connect(self._path)
-        self.sock = sock
+def _unix_connection_class() -> type:
+    import http.client
+
+    class _UnixConnection(http.client.HTTPConnection):
+        """HTTP/1.1 over a Unix domain socket."""
+
+        def __init__(self, path: str, timeout: float) -> None:
+            super().__init__("localhost", timeout=timeout)
+            self._path = path
+
+        def connect(self) -> None:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(self.timeout)
+            sock.connect(self._path)
+            self.sock = sock
+
+    return _UnixConnection
+
+
+def __getattr__(name: str):
+    # `_UnixConnection` subclasses http.client.HTTPConnection, so it is built on
+    # first use and then kept, as if it had been defined here.
+    if name == "_UnixConnection":
+        cls = globals()["_UnixConnection"] = _unix_connection_class()
+        return cls
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _micros(when) -> int | None:
@@ -111,6 +127,9 @@ class Client:
         self.socket_path = socket_path
 
     def _request(self, method: str, path: str, body: Any = None, params: dict | None = None) -> Any:
+        import urllib.error
+        import urllib.request
+
         target = path
         if params:
             clean = {k: v for k, v in params.items() if v is not None and v != ""}
@@ -144,6 +163,9 @@ class Client:
 
     def _request_bytes(self, method: str, path: str, data: bytes | None = None, params: dict | None = None) -> bytes:
         """Send or fetch raw bytes (persisted results); raises `ApiError` on an error status."""
+        import urllib.error
+        import urllib.request
+
         target = path
         if params:
             target += "?" + urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
@@ -165,7 +187,7 @@ class Client:
             raise ServerUnavailable(f"cannot reach {self.base_url}: {exc.reason}") from None
 
     def _request_unix(self, method: str, target: str, data: bytes | None, headers: dict) -> Any:
-        conn = _UnixConnection(self.socket_path, self.timeout)
+        conn = (globals().get("_UnixConnection") or __getattr__("_UnixConnection"))(self.socket_path, self.timeout)
         try:
             conn.request(method, target, body=data, headers=headers)
             resp = conn.getresponse()

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Engines start lighter.** `http.client`, `urllib.request` (with the `email` parser behind them) and `asyncio` are now imported when a flow first needs them, not when an engine starts. On an Apple silicon laptop a module's first run starts in about 37 ms instead of 42 ms, and an idle engine holds about 31 MB instead of 34 MB. No public name or behaviour changes.
+
 ## 3.4.3 (2026-12-01)
 
 - **Fix: a run could be handed to two engines and end up with none.** The line refused a run that was already in it, but not one an engine had taken a moment earlier. A second request to queue the same run in that moment, from its due timer for example, put it in line again; a second engine took it, the first engine's reports were then refused as stale, the second engine's start was refused because the run had already begun, and both moved on. The run stayed `Pending` or `Running` for ever with every engine idle, and a schedule waiting on it stopped. Queueing a run that an engine holds or is being handed now does nothing, decided under the same lock an engine takes a run with.

@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
-import concurrent.futures
 import dataclasses
 import inspect
 import json
@@ -216,6 +214,8 @@ class _Loop:
     def get(self):
         with self._lock:
             if self._loop is None:
+                import asyncio  # loaded with the first async route, not at import
+
                 loop = asyncio.new_event_loop()
                 thread = threading.Thread(target=loop.run_forever, name="cereyan-routes-loop", daemon=True)
                 thread.start()
@@ -262,6 +262,9 @@ class Dispatcher:
         try:
             kwargs = bind_arguments(route, request)
             if inspect.iscoroutinefunction(route.handler):
+                import asyncio
+                import concurrent.futures
+
                 future = asyncio.run_coroutine_threadsafe(route.handler(**kwargs), self._loop.get())
                 try:
                     result = future.result(timeout=self.async_timeout)
