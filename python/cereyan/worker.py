@@ -345,24 +345,33 @@ class Worker:
             argv += ["--nice", str(int(cmd["nice"]))]
         # The checkout is the engine's working directory, so a relative path in
         # a flow means the same file it means on the server.
-        self.engines[engine_id] = subprocess.Popen(argv, cwd=self.directory, env=self._env(), stdin=subprocess.DEVNULL)
+        # A group of its own, as the server starts its engines: stopping the
+        # engine then stops what its run started, and a Ctrl-C aimed at the
+        # worker does not interrupt the runs it waits for.
+        self.engines[engine_id] = subprocess.Popen(argv, cwd=self.directory, env=self._env(),
+                                                   stdin=subprocess.DEVNULL, **_own_group())
         self.say("info", f"engine {engine_id} started for {cmd['module']}")
 
     def stop_engine(self, engine_id: str | None, grace: float = 10.0) -> None:
         proc = self.engines.get(engine_id or "")
         if proc is None or proc.poll() is not None:
             return
-        proc.terminate()
+        _signal_engine(proc, kill=False)
         try:
             proc.wait(timeout=grace)
         except subprocess.TimeoutExpired:
-            proc.kill()
+            _signal_engine(proc, kill=True)
 
     def reap(self) -> None:
         for engine_id, proc in list(self.engines.items()):
             code = proc.poll()
             if code is not None:
                 del self.engines[engine_id]
+                # An engine told to exit, or retiring after its runs, exits 0.
+                # One that died from a signal or an error may have been mid-run,
+                # and what that run started would run beside its rerun.
+                if code != 0:
+                    _kill_leftovers(proc.pid)
                 self.say("info" if code == 0 else "warning", f"engine {engine_id} exited ({code})")
 
     # -- loop -------------------------------------------------------------
@@ -485,6 +494,53 @@ class Worker:
         self.say("info", "stopping; waiting for running engines to finish (signal again to leave them)")
         self.drain_and_wait()
         return 0
+
+
+def _own_group() -> dict[str, Any]:
+    """``Popen`` arguments that start an engine leading a process group of its own."""
+    if os.name == "nt":
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
+def _leads_another_group(pid: int) -> bool:
+    """Whether ``pid`` leads a group of its own that is not this worker's."""
+    try:
+        return os.getpgid(pid) == pid and os.getpgrp() != pid
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+def _signal_engine(proc: subprocess.Popen, *, kill: bool) -> None:
+    """Terminate or kill an engine and what its run started.
+
+    The engine's whole group on Unix when it leads one (engines started by an
+    older worker share the worker's and are signalled alone); its process tree
+    on Windows.
+    """
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
+        return
+    if _leads_another_group(proc.pid):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL if kill else signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        return
+    if kill:
+        proc.kill()
+    else:
+        proc.terminate()
+
+
+def _kill_leftovers(pid: int) -> None:
+    """Kill what is left of the group a dead engine led. Nothing left is usual."""
+    if os.name == "nt" or pid <= 1 or os.getpgrp() == pid:
+        return
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
 
 
 def parse_labels(text: str | None) -> dict[str, str]:

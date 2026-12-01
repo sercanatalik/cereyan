@@ -3200,6 +3200,14 @@ impl Supervisor {
             // the rest have no process of ours.
             if let Some(e) = inner.engines.remove(&id) {
                 if let Some(run_id) = e.current_run {
+                    // It died mid-run: what the run started is still going,
+                    // and would run beside the crash rerun. An engine that
+                    // died idle is left alone.
+                    if e.location == Location::Local {
+                        if let Some(pid) = e.pid {
+                            process::kill_leftovers(pid);
+                        }
+                    }
                     out.push((run_id, false, id));
                 }
             }
@@ -3248,7 +3256,8 @@ impl Supervisor {
                     r.id,
                     self.retire_grace.as_secs()
                 );
-                let _ = r.child.kill();
+                // The group, so whatever its last run started goes with it.
+                process::kill(r.child.id());
                 let _ = r.child.wait();
                 self.counters.killed.fetch_add(1, Ordering::Relaxed);
                 self.counters.reaped.fetch_add(1, Ordering::Relaxed);
@@ -4984,6 +4993,102 @@ mod lifecycle_tests {
         assert_eq!(s.retiring_count(), 0);
         assert_eq!(s.counters.killed.load(Ordering::Relaxed), 1);
         assert!(!process::is_alive(pid));
+    }
+
+    /// A process leading its own group, as an engine is started, with a
+    /// `sleep` it started in the background. Returns it and the sleep's pid.
+    #[cfg(unix)]
+    fn engine_with_a_program() -> (Child, u32) {
+        use std::io::BufRead;
+        use std::os::unix::process::CommandExt;
+        let mut shell = Command::new("sh")
+            .args(["-c", "sleep 600 & echo $!; wait"])
+            .stdout(std::process::Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .expect("sh starts");
+        let mut line = String::new();
+        std::io::BufReader::new(shell.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        (shell, line.trim().parse().unwrap())
+    }
+
+    /// Whether `pid` is gone within two seconds (an orphan is reaped by init).
+    #[cfg(unix)]
+    fn gone(pid: u32) -> bool {
+        let until = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < until {
+            if !process::is_alive(pid) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_retired_engine_that_does_not_exit_is_killed_with_what_it_started() {
+        let mut s = sup(2);
+        s.retire_grace = Duration::from_millis(100);
+        let (shell, program) = engine_with_a_program();
+        let e = engine("a", "etl", Some(shell));
+        let pid = e.pid.unwrap();
+        insert(&s, e);
+        s.forget_engine("a");
+        std::thread::sleep(Duration::from_millis(150));
+        s.sweep();
+        assert_eq!(s.counters.killed.load(Ordering::Relaxed), 1);
+        assert!(!process::is_alive(pid));
+        assert!(gone(program), "the program its run started outlived it");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_engine_that_dies_mid_run_leaves_nothing_running() {
+        let s = sup(2);
+        let (shell, program) = engine_with_a_program();
+        let mut e = engine("a", "etl", Some(shell));
+        e.current_run = Some(7);
+        let pid = e.pid.unwrap();
+        insert(&s, e);
+        // Killed alone, as the system kills a process for memory.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        let until = Instant::now() + Duration::from_secs(2);
+        let mut crashed = Vec::new();
+        while crashed.is_empty() && Instant::now() < until {
+            crashed = s.sweep();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            crashed.first().map(|c| c.0),
+            Some(7),
+            "the run goes to the crash path"
+        );
+        assert!(
+            gone(program),
+            "the program would run beside the crash rerun"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_engine_that_dies_idle_leaves_its_processes_alone() {
+        let s = sup(2);
+        let (shell, program) = engine_with_a_program();
+        let e = engine("a", "etl", Some(shell));
+        let pid = e.pid.unwrap();
+        insert(&s, e);
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        let until = Instant::now() + Duration::from_secs(2);
+        while s.inner.lock().unwrap().engines.contains_key("a") && Instant::now() < until {
+            s.sweep();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let alive = process::is_alive(program);
+        unsafe { libc::kill(program as libc::pid_t, libc::SIGKILL) };
+        assert!(alive, "an idle engine's leftovers are not signalled");
     }
 
     #[cfg(unix)]

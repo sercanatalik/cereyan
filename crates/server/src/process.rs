@@ -17,11 +17,33 @@ pub fn is_alive(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether `pid` leads a process group of its own that is not this process's.
+/// Engines are started that way, so a program a run starts is in the
+/// engine's group unless it left it. The second test keeps a signal meant for
+/// an engine from ever reaching the server's own group.
+#[cfg(unix)]
+fn leads_another_group(pid: libc::pid_t) -> bool {
+    pid > 1 && unsafe { libc::getpgid(pid) == pid && libc::getpgrp() != pid }
+}
+
+/// Send `sig` to an engine and every process still in its group, or to the
+/// engine alone when it does not lead a group of its own.
+#[cfg(unix)]
+fn signal_engine(pid: u32, sig: libc::c_int) {
+    let pid = pid as libc::pid_t;
+    unsafe {
+        if leads_another_group(pid) {
+            libc::killpg(pid, sig);
+        } else if pid > 1 {
+            libc::kill(pid, sig);
+        }
+    }
+}
+
+/// Ask an engine, and the processes its run started, to stop.
 #[cfg(unix)]
 pub fn terminate(pid: u32) {
-    unsafe {
-        libc::kill(pid as libc::pid_t, libc::SIGTERM);
-    }
+    signal_engine(pid, libc::SIGTERM);
 }
 
 #[cfg(windows)]
@@ -30,19 +52,37 @@ pub fn terminate(pid: u32) {
     kill(pid);
 }
 
+/// Kill an engine and the processes its run started.
 #[cfg(unix)]
 pub fn kill(pid: u32) {
-    unsafe {
-        libc::kill(pid as libc::pid_t, libc::SIGKILL);
-    }
+    signal_engine(pid, libc::SIGKILL);
 }
 
 #[cfg(windows)]
 pub fn kill(pid: u32) {
+    // /T ends the processes the engine started along with it.
     let _ = std::process::Command::new("taskkill")
-        .args(["/PID", &pid.to_string(), "/F"])
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
         .output();
 }
+
+/// Kill what is left of the group an engine led, after the engine itself
+/// exited. A group outlives its leader while members remain, and its id is
+/// not given to a new process until then, so this reaches only processes the
+/// engine started. Nothing left is the usual case and is not an error.
+#[cfg(unix)]
+pub fn kill_leftovers(pid: u32) {
+    let pid = pid as libc::pid_t;
+    if pid > 1 && unsafe { libc::getpgrp() } != pid {
+        unsafe {
+            libc::killpg(pid, libc::SIGKILL);
+        }
+    }
+}
+
+/// Windows cannot find a dead process's children by its id: nothing to do.
+#[cfg(windows)]
+pub fn kill_leftovers(_pid: u32) {}
 
 /// Resident memory of `pid` in bytes, or `None` where it cannot be read (the
 /// process is gone, or the platform is not Linux or macOS).
@@ -102,6 +142,96 @@ mod tests {
         assert_eq!(statm_resident_bytes("2048", 4096), None, "truncated");
         assert_eq!(statm_resident_bytes("", 4096), None);
         assert_eq!(statm_resident_bytes("2048 300 1", 0), None, "no page size");
+    }
+
+    /// A shell leading its own group, as an engine does, with a `sleep` it
+    /// started in the background, as a run starts a program. Returns the
+    /// shell and the sleep's pid.
+    #[cfg(unix)]
+    fn leader_with_a_child() -> (std::process::Child, u32) {
+        use std::io::BufRead;
+        use std::os::unix::process::CommandExt;
+        let mut shell = std::process::Command::new("sh")
+            .args(["-c", "sleep 600 & echo $!; wait"])
+            .stdout(std::process::Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(shell.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        (shell, line.trim().parse().unwrap())
+    }
+
+    /// Whether `pid` is gone within two seconds. A killed orphan is reaped by
+    /// init, so it may answer for a moment as a zombie.
+    #[cfg(unix)]
+    fn gone(pid: u32) -> bool {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < until {
+            if !is_alive(pid) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminating_an_engine_reaches_what_it_started() {
+        let (mut shell, sleep) = leader_with_a_child();
+        terminate(shell.id());
+        shell.wait().unwrap();
+        assert!(gone(sleep), "the program the engine started outlived it");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn killing_an_engine_reaches_what_it_started() {
+        let (mut shell, sleep) = leader_with_a_child();
+        kill(shell.id());
+        shell.wait().unwrap();
+        assert!(gone(sleep));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leftovers_of_a_dead_engine_are_killed() {
+        let (mut shell, sleep) = leader_with_a_child();
+        // The engine dies alone, as an out-of-memory kill would take it.
+        unsafe { libc::kill(shell.id() as libc::pid_t, libc::SIGKILL) };
+        shell.wait().unwrap();
+        assert!(
+            is_alive(sleep),
+            "the program outlives its engine until cleaned up"
+        );
+        kill_leftovers(shell.id());
+        assert!(gone(sleep));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_process_outside_a_group_of_its_own_is_signalled_alone() {
+        // Started in this test's own group: a group signal would hit the test.
+        let mut child = std::process::Command::new("sleep")
+            .arg("600")
+            .spawn()
+            .unwrap();
+        assert!(!leads_another_group(child.id() as libc::pid_t));
+        kill(child.id());
+        child.wait().unwrap();
+        // Still here, so the group was not signalled.
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn this_process_group_is_never_signalled() {
+        let own = unsafe { libc::getpgrp() };
+        assert!(!leads_another_group(own));
+        // kill_leftovers refuses it too; reaching here proves it.
+        kill_leftovers(own as u32);
     }
 
     #[test]

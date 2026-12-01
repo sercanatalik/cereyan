@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Fix: a program a run started could outlive its engine.** When the server or a worker terminated or killed an engine (a cancel or timeout the engine did not stop at once, an engine that would not exit), only the engine was signalled. A program the run had started with `subprocess` kept running, and with `max_concurrent=1` the flow's next run could start beside it. The signal now goes to the engine's whole process group, and on Windows to its process tree. When an engine dies while it executes a run, the server or worker kills what is left of its group before the crash rerun starts. An engine that retires on its own after its runs is unchanged. **Behaviour change:** a program that must keep running after its engine is stopped has to start in a session of its own (`subprocess.Popen(..., start_new_session=True)`). [Stop the programs a run started](https://sercanatalik.github.io/cereyan/guides/retries-timeouts-crashes/#stop-the-programs-a-run-started)
+- **Changed: a worker's engines run in a process group of their own,** as the server's do. A Ctrl-C at the worker's terminal now reaches only the worker, which waits for its running engines as it says it does, instead of also interrupting their runs. Signal the worker a second time to leave them, as before.
+
 ## 3.5.0 (2026-12-01)
 
 - **Changed: processors may go above the CPU count.** `max_engines` from `cereyan.toml`, `--max-engines`, `app.serve` or `PATCH /api/settings` is applied as given instead of being lowered to the CPU count, for runs that mostly wait on a subprocess, the network or a database. The server warns at startup and when processors are raised above the CPUs, `cereyan check` reports it, and the Queue page shows the count in amber and no longer disables its add button at the CPU count. **Behaviour change:** `PATCH /api/settings` with `max_engines` above the CPU count now answers 200 instead of 422; below 1 is still refused. `cap` in `GET /api/queue` and `cpu_cap` in `GET /api/settings` are the CPU count, above which the server warns. Workers' `--processors` keep their cap.
