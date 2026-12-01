@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.6.0 (2026-12-01)
 
 - **Run a program from a flow with `cereyan.command`.** `command.run(argv, ...)` and `command.Tool(program, ...)` run an external program from a flow, a task or a code rule. The program gets exactly the `env` given, or the engine's environment without one. Its output reaches the run's log line by line while it runs (standard output at INFO, standard error at WARNING). Its exit code decides the outcome through `exit_codes`: `command.OK`, an exception class to raise, or `cereyan.Abort` for a failure no retry can help; any other non-zero code raises `command.CommandFailed` with the code and the last lines of output. With `events`, JSON lines become events. With `ack`, a long-running program's marks are written back on its standard input only once the events before them have reached the server, so it saves its place only past what cereyan holds. A cancel, a timeout or the call's own `timeout` stops the program: SIGTERM, then a kill after `grace` seconds. [How to run a program from a flow](https://sercanatalik.github.io/cereyan/guides/run-a-program/)
 - **Fix: a task with `timeout_seconds` lost its run.** Its body runs on a thread of its own, which started without the run's context: inside it, `get_run_logger()` lines were missing from the run's log, events and artifacts did not attach to the run, and a cancel could not be seen. The thread now carries the run.
