@@ -46,7 +46,15 @@ TARGETS_MS = {
     # against reached 10) and the wall time for the batch.
     "churn_spawns_per_run": 1.5,
     "churn_64_runs_ms": 10_000.0,
+    # Footprint of a project of many small modules: engines kept once each of
+    # nine modules has run, the median memory of one idle engine, and the time
+    # a module with no engine waits for its first run to start. Baseline only:
+    # no target until a change sets out to move them.
+    "footprint_engines_9_modules": None,
+    "engine_rss_mb": None,
+    "engine_cold_start_ms": None,
 }
+UNITS = {"footprint_engines_9_modules": "", "engine_rss_mb": " MB"}
 FLOORS = {"task_transitions_per_s": 20_000.0, "log_lines_per_s": 100_000.0}
 
 PIPELINE = '''
@@ -276,6 +284,63 @@ def bench_churn() -> dict:
     return {"churn_spawns_per_run": spawned / len(ids), "churn_64_runs_ms": wall_ms}
 
 
+def engine_memory_mb(pid: int) -> float | None:
+    """Memory of one engine process in MB: proportional memory on Linux, which
+    shares pages between the processes that map them, resident memory elsewhere.
+    None when it cannot be read."""
+    try:
+        with open(f"/proc/{pid}/smaps_rollup") as fh:
+            for line in fh:
+                if line.startswith("Pss:"):
+                    return int(line.split()[1]) / 1024
+    except OSError:
+        pass
+    try:
+        out = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True, check=True).stdout
+        return int(out.strip()) / 1024
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        return None
+
+
+def bench_footprint() -> dict:
+    """Nine modules on four processors, each run once in turn: the engines the
+    server then keeps, their memory, and the cold start of each module's first run."""
+    home = tempfile.mkdtemp(prefix="cereyan-footprint-")
+    proj = os.path.join(home, "lane")
+    os.makedirs(proj)
+    names = [f"m{i}" for i in range(9)]
+    for i, name in enumerate(names):
+        with open(os.path.join(proj, f"{name}.py"), "w") as fh:
+            fh.write(CHURN_MODULE.format(project=f"p{i}", name=name))
+    srv = Server(home, proj, args=["--max-engines", "4"])
+    try:
+        url = srv.url
+        flows = {f["name"]: f for f in api(url, "/api/flows")}
+        cold = []
+        for name in names:
+            r = api(url, f"/api/flows/{flows[name]['id']}/runs", {"parameters": {}})
+            done = wait_run(url, r["id"])
+            assert done["state"]["type"] == "Completed", f"footprint: {name} ended {done['state']['type']}"
+            cold.append((done["start_time"] - done["created_at"]) / 1000)
+        # Every run has completed; wait for each engine to be back asking for work.
+        deadline = time.time() + 30
+        while True:
+            engines = [e for e in api(url, "/api/engines")["engines"] if e["host"] == "server" and e["status"] != "exiting"]
+            if all(e["status"] == "idle" for e in engines) or time.time() > deadline:
+                break
+            time.sleep(0.05)
+        memory = [m for m in (engine_memory_mb(e["pid"]) for e in engines if e.get("pid")) if m is not None]
+    finally:
+        srv.stop()
+    results = {
+        "footprint_engines_9_modules": float(len(engines)),
+        "engine_cold_start_ms": sorted(cold)[len(cold) // 2],
+    }
+    if memory:
+        results["engine_rss_mb"] = sorted(memory)[len(memory) // 2]
+    return results
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--update-baseline", action="store_true")
@@ -290,6 +355,7 @@ def main() -> int:
     args = ap.parse_args()
     results = bench(args.quick)
     results.update(bench_churn())
+    results.update(bench_footprint())
     baseline = json.load(open(BASELINE)) if os.path.exists(BASELINE) else {}
     if not baseline and not args.update_baseline:
         print(f"no baseline for {PLATFORM} ({BASELINE}); checking targets only", file=sys.stderr)
@@ -308,7 +374,7 @@ def main() -> int:
                 status = "REGRESSED >20%"
         if status not in ("ok", "misses target"):
             failed.append(name)
-        unit = "/s" if higher_better else (" µs" if name.endswith("_us") else " ms")
+        unit = "/s" if higher_better else UNITS.get(name, " µs" if name.endswith("_us") else " ms")
         print(f"{name:28} {value:14.2f}{unit:>0} {base if base is not None else float('nan'):14.2f} {ceiling if ceiling is not None else float('nan'):10.1f}  {status}")
     if args.update_baseline:
         json.dump(results, open(BASELINE, "w"), indent=2)

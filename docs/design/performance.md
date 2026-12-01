@@ -15,6 +15,18 @@ These targets shaped the design (a Rust core, batched reporting, an in-memory wo
 | Orchestration cost per completed task run | under 200 µs |
 | Dispatch poll (`take_work`) with 10k queued runs across 4 modules | under 1 ms |
 
+## Footprint
+
+A server keeps one engine process for each module it serves, so a project of many small modules spends memory on engines rather than on work. Three numbers track this. They have a baseline but no target yet: they exist so that a change meant to reduce the footprint can show what it moved.
+
+| Number | What it measures |
+|---|---|
+| `footprint_engines_9_modules` | Engines the server keeps once each of nine modules has run once, on four processors |
+| `engine_rss_mb` | Median memory of one idle engine: proportional memory on Linux, resident memory elsewhere |
+| `engine_cold_start_ms` | Median time from creating a run to its start, for a module with no engine yet |
+
+On an Apple silicon laptop the server keeps 9 engines of about 34 MB each, and a module's first run starts about 42 ms after it is created, against about 1 ms once its engine is warm.
+
 ## How they are checked
 
 `just bench` runs two suites:

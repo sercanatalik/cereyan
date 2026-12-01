@@ -7,5 +7,8 @@
   "runs_list_query_1m_ms": 0.3914812463335693,
   "counts_ms": 0.17813750077039003,
   "backfill_10k_create_ms": 163.1327501963824,
-  "schedule_drift_ms": 18.072
+  "schedule_drift_ms": 18.072,
+  "footprint_engines_9_modules": 9.0,
+  "engine_cold_start_ms": 41.56,
+  "engine_rss_mb": 34.17
 }
