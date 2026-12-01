@@ -303,7 +303,12 @@ class _Session:
             pass  # the program has ended; its exit code says how
 
     def _check(self) -> None:
-        if self.backend is not None and self.backend.cancel_requested():
+        from .runners import body_abandoned
+
+        # A task body on its own thread is given up on when its task times out
+        # or a cancel interrupts the run, which can end the run, and its cancel
+        # flag, before this thread looks.
+        if body_abandoned() or (self.backend is not None and self.backend.cancel_requested()):
             from . import context
             from .engine.runner import TaskCancelled
 

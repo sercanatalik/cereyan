@@ -249,3 +249,57 @@ def test_the_events_are_flushed_before_the_mark_is_written(monkeypatch):
     result = command.run(py(FOLLOWER), events=name, ack="mark")
     assert order == ["emit 1", "emit 2", "flush"]
     assert result.output == "saved place 2"
+
+
+def test_a_timed_task_that_times_out_stops_its_program(store, tmp_path):
+    from server_helpers import is_alive
+
+    pid_file = tmp_path / "pid"
+    sleeper = py(f"import os, time; open({str(pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(600)")
+
+    @task(timeout_seconds=1)
+    def slow():
+        command.run(sleeper, grace=0.5)
+
+    @flow
+    def lane():
+        slow()
+
+    with pytest.raises(TimeoutError):
+        lane()
+    program = int(pid_file.read_text())
+    import time
+
+    end = time.time() + 5
+    while is_alive(program) and time.time() < end:
+        time.sleep(0.05)
+    assert not is_alive(program), "the task timed out and its program ran on"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="pthread_kill")
+def test_an_interrupted_wait_abandons_the_task_body():
+    """A cancel interrupts the caller's wait: the body learns it was given up
+    on even after the run, and its cancel flag, are gone."""
+    import signal
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    from cereyan.runners import ThreadRunner, body_abandoned
+
+    seen = threading.Event()
+
+    def fn():
+        end = time.time() + 10
+        while time.time() < end:
+            if body_abandoned():
+                seen.set()
+                return
+            time.sleep(0.02)
+
+    main = threading.main_thread().ident
+    threading.Timer(0.3, lambda: signal.pthread_kill(main, signal.SIGINT)).start()
+    with pytest.raises(KeyboardInterrupt):
+        ThreadRunner().run_function(SimpleNamespace(fn=fn), (), {}, 30)
+    assert seen.wait(2), "the body never learned it was abandoned"
+    assert not body_abandoned(), "outside a task body it is never set"

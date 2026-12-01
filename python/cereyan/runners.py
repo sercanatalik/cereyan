@@ -260,13 +260,37 @@ class ThreadRunner(BaseRunner):
         # A new thread starts with no context: copy it, or the body would not
         # see its run, and its logs, events and artifacts would not reach it.
         ctx = contextvars.copy_context()
+        # Set when this call stops waiting for the body: its timeout passed, or
+        # a cancel interrupted the wait. The run may be over by then, and with
+        # it the run's cancel flag, so code in the body checks this instead.
+        abandoned = threading.Event()
+        ctx.run(_abandoned.set, abandoned)
         t = threading.Thread(target=ctx.run, args=(body,), daemon=True, name="cereyan-task-body")
         t.start()
-        if not done.wait(timeout):
+        try:
+            finished = done.wait(timeout)
+        except BaseException:
+            abandoned.set()
+            raise
+        if not finished:
+            abandoned.set()
             raise TimeoutError(f"task exceeded {timeout} s")
         if "error" in holder:
             raise holder["error"]
         return holder.get("value")
+
+
+_abandoned: contextvars.ContextVar[threading.Event | None] = contextvars.ContextVar(
+    "cereyan_task_abandoned", default=None
+)
+
+
+def body_abandoned() -> bool:
+    """Whether the task body running on this thread has been given up on: its
+    caller stopped waiting because the task timed out or the run was cancelled.
+    Always ``False`` outside a task that runs on a thread of its own."""
+    event = _abandoned.get()
+    return event is not None and event.is_set()
 
 
 def _process_entry(task, args, kwargs, conn):
