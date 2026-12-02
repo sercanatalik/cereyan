@@ -49,6 +49,7 @@ cereyan worker . --host https://cereyan.internal      # on another machine: its 
 - **One process to serve.** The API, the web UI, the scheduler, one queue, a warm pool of engine processes, rules, and MCP, in one `cereyan serve`. The Queue page shows every run in line and why it waits, and lets you add or remove processors while the server runs.
 - **Workers when you need them.** `cereyan worker` runs on another machine with its own checkout and connects out to the server: when the server's processors are full, runs spill over to workers whose code matches. The store, results and secrets stay on the server, every hand-off carries a lease, the Workers tab shows each machine's status, host and schedule, and each worker serves a status page of its own.
 - **Data-pipeline semantics.** Targets make reruns idempotent, backfills cover date ranges or listed values, resources are named semaphores that can be keyed by parameter, flows chain and fan in by key, unique keys stop duplicate runs, continuous schedules run a flow again a set time after each run ends, and rules react to events or to their absence.
+- **Fast on one machine.** On a laptop the server takes about 70,000 task transitions a second, a task run costs about 40 µs of orchestration whether a flow runs under the server or as a script, and a server starts in tens of milliseconds on a history of a million runs. One engine process serves a whole project, and the UI's first load is under 200 KB on the wire. The [performance targets](https://sercanatalik.github.io/cereyan/design/performance/) are checked by benchmarks in CI.
 - **Durable runs.** Every completed task is checkpointed, so a crash rerun or a retry from failure resumes after the last finished task; a run can sleep, wait for an event, a target, or a message sent through the API, or snooze without holding an engine; and a task keeps notes that survive its retries.
 
 ## Screenshots
@@ -88,9 +89,11 @@ names, signatures, defaults, routes, event payloads and the database schema — 
 Windows lacks the Unix socket and engine niceness, and cannot interrupt a flow blocked in
 most I/O; [Install](https://sercanatalik.github.io/cereyan/get-started/install/#windows)
 lists what that changes.
-Read the [changelog](https://sercanatalik.github.io/cereyan/changelog/) before upgrading: 3.0 changes
-the engine protocol (servers and workers of 2.x and 3.0 do not mix), migrates the store,
-and starts a server with one processor instead of one per CPU.
+Read the [changelog](https://sercanatalik.github.io/cereyan/changelog/) before upgrading across a
+major version: 4.0 does not open a database written by 3.x (it refuses to start on one and
+leaves the file untouched), servers and workers of 3.x and 4.0 do not mix, and one engine serves
+every module of a project unless `engine_scope = "module"` is set.
+[Upgrade](https://sercanatalik.github.io/cereyan/get-started/install/#upgrade) has the steps.
 Issues and questions are welcome.
 
 ## Development

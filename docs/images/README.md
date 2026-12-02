@@ -23,7 +23,7 @@ The agent images need the `pydantic-ai` extra; their runs are started only when 
 | `artifacts.png`, `rules.png`, `variables.png`, `settings.png` | Those pages with the seeded artifacts, rules, and variables |
 | `agent-approval.png`, `agent-run.png` | The [Durable agent](../examples/durable_agent.md) run paused on its refund approval, then completed with the first agent run's model requests and tool calls `Replayed` on the resumed pass |
 | `agent-crashed.png`, `agent-recovered.png`, `agent-in-doubt.png` | The [agent payments](../examples/agent_payments.md) chain: the first run crashed with `refund` interrupted, its rerun with `refund` `Recovered` by the probe and `email_customer` interrupted, and the third run asking whether the email went out, with "happened" chosen |
-| `queue.png` | The Queue page with four idle processors and three runs under Starting later |
+| `queue.png` | The Queue page with four processors, two of them with an idle engine that serves the whole project, and three runs under Starting later |
 | `worker.png` | A worker's status page, from a second server with a token and one processor so runs spill over to the worker: seven completed runs and one failed, in the light theme |
 
 Every file here must be referenced from a page with alt text that says what the picture shows. When the script changes what a picture shows, update its alt text on the pages that use it.

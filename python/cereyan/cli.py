@@ -44,7 +44,7 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--port", type=int, help="TCP port (also CEREYAN_PORT or [server] port; default 4200, 0 picks a free port)")
     serve.add_argument("--max-engines", type=int, help="processors: runs that may execute at once (default 1; above the CPU count is allowed, with a warning; also [server] max_engines)")
     serve.add_argument("--engine-scope", choices=["module", "project"], help="what a warm engine serves: every module of its directory (default) or one flow module (also [server] engine_scope)")
-    serve.add_argument("--warm-engines", type=int, help="engine processes kept warm, idle or busy (default one per flow module, at most twice the CPU count; also [server] warm_engines)")
+    serve.add_argument("--warm-engines", type=int, help="engine processes kept warm, idle or busy (default one per project, at most twice the CPU count; also [server] warm_engines)")
     serve.add_argument("--engine-max-runs", type=int, help="recycle an engine after this many runs (also [server] engine_max_runs)")
     serve.add_argument("--no-open", action="store_true", help="do not open the browser")
     serve.add_argument("--crash-retries", type=int, help="default crash retry limit (flow decorators override)")

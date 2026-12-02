@@ -91,7 +91,7 @@ The server logs to standard error: one line per start with the address and auth 
 
 ## Upgrading
 
-Stop the service, install the new wheel into the same environment, start it. Migrations run on the first open; downgrades are noted in the [changelog](../changelog.md) when they need care.
+Stop the service, install the new wheel into the same environment, start it. Within a major version the database is migrated on the first open; downgrades are noted in the [changelog](../changelog.md) when they need care. A new major version may not open the old database at all: 4.0 refuses one written by 3.x and leaves it untouched, so read [Upgrade](../get-started/install.md#upgrade) first.
 
 ## Picking up code changes
 

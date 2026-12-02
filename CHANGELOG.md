@@ -39,6 +39,7 @@
 - **Faster transitions.** The statements behind every run and task-run transition are compiled once per connection instead of on each call, and a report of many task runs no longer slows quadratically.
 - **Smaller indexes.** An index no query used is dropped, and indexes on columns that are mostly empty cover only the rows that have a value.
 - **Changed: a name prefix in the events list matches case.** `GET /api/events?name=run.*` is now a range on the name index, where it was a case-insensitive scan of the table.
+- **Fix: after a few reloads a page could wait many seconds for its data.** A page that is left may be kept by the browser so that Back is instant, and the UI left its event stream open on it. A browser allows a server six connections, so after about five reloads or links opened from outside in one tab, the next page drew its frame and then waited for a connection, up to twenty seconds, with the server idle. The UI now closes its stream when the page is left and opens it again, from the last event it saw, if the page comes back. Present in 3.x as well.
 - **Fix: a rule's deadline check read every stored event of a name.** It now reads only the time window it asks about.
 
 ## 3.6.0 (2026-12-01)
