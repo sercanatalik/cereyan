@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (4.0.0)
+## 4.0.0 (2026-12-02)
 
 4.0 is a breaking release. It does not open a 3.x database and makes no promise of compatibility with 3.x in its API, engine protocol or behaviour.
 
