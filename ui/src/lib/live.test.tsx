@@ -134,3 +134,57 @@ test("a hidden tab fetches nothing until it is shown again", async () => {
   expect(flows.fetched).toHaveBeenCalledTimes(1);
   flows.stop();
 });
+
+import { QueryClientProvider } from "@tanstack/react-query";
+import { render } from "@testing-library/react";
+import { LiveProvider } from "./live";
+
+describe("the stream and a page that is left", () => {
+  class FakeSource {
+    static opened: FakeSource[] = [];
+    closed = false;
+    onopen: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    constructor(public url: string) {
+      FakeSource.opened.push(this);
+    }
+    addEventListener() {}
+    close() {
+      this.closed = true;
+    }
+  }
+  beforeEach(() => {
+    FakeSource.opened = [];
+    vi.stubGlobal("EventSource", FakeSource);
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  const pageEvent = (type: string, persisted: boolean) =>
+    Object.assign(new Event(type), { persisted }) as PageTransitionEvent;
+
+  test("the stream is closed when the page is left and opened again when it comes back", () => {
+    const view = render(
+      <QueryClientProvider client={new QueryClient()}>
+        <LiveProvider>
+          <span />
+        </LiveProvider>
+      </QueryClientProvider>,
+    );
+    expect(FakeSource.opened).toHaveLength(1);
+    // Left, perhaps kept for Back: the connection must not stay open with it.
+    window.dispatchEvent(pageEvent("pagehide", true));
+    expect(FakeSource.opened[0].closed).toBe(true);
+    // Shown for the first time is not a return: nothing to reopen twice.
+    window.dispatchEvent(pageEvent("pageshow", false));
+    expect(FakeSource.opened).toHaveLength(1);
+    // Back from the browser's cache: a new stream.
+    window.dispatchEvent(pageEvent("pageshow", true));
+    expect(FakeSource.opened).toHaveLength(2);
+    expect(FakeSource.opened[1].closed).toBe(false);
+    // And only one, however often the page says it is shown.
+    window.dispatchEvent(pageEvent("pageshow", true));
+    expect(FakeSource.opened).toHaveLength(2);
+    view.unmount();
+    expect(FakeSource.opened[1].closed).toBe(true);
+  });
+});

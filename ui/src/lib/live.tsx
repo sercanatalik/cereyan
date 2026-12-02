@@ -182,7 +182,7 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
     document.addEventListener("visibilitychange", shown);
 
     const connect = () => {
-      if (closed) return;
+      if (closed || source) return;
       const since = lastSeq.current ? `?since=${lastSeq.current}` : "";
       source = new EventSource(`${basePath()}/api/stream${since}`);
       const handle = (kind: string) => (raw: MessageEvent) => {
@@ -230,15 +230,36 @@ export function LiveProvider({ children }: { children: React.ReactNode }) {
       source.onerror = () => {
         setStatus("reconnecting");
         source?.close();
+        source = null;
         timer = setTimeout(connect, retry);
         retry = Math.min(retry * 2, 10_000);
       };
     };
     connect();
+    // A page that is left may be kept by the browser to make Back instant, and
+    // a stream left open on it holds one of the six connections a browser
+    // allows a server: after a few reloads the next page's requests wait for
+    // a connection. So the stream is closed when the page is left, and opened
+    // again, from the last event seen, if the page comes back.
+    const left = () => {
+      if (timer) clearTimeout(timer);
+      timer = undefined;
+      source?.close();
+      source = null;
+    };
+    const back = (event: PageTransitionEvent) => {
+      if (!event.persisted) return;
+      connect();
+      refreshNow(client);
+    };
+    window.addEventListener("pagehide", left);
+    window.addEventListener("pageshow", back);
     return () => {
       closed = true;
       if (timer) clearTimeout(timer);
       document.removeEventListener("visibilitychange", shown);
+      window.removeEventListener("pagehide", left);
+      window.removeEventListener("pageshow", back);
       source?.close();
     };
   }, [client]);
