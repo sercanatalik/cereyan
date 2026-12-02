@@ -162,7 +162,13 @@ def execute_work(client: _core.Client, work: dict, module, import_error: str | N
         if flow is None:
             backend.transition_run("Pending")
             backend.transition_run("Running")
-            backend.transition_run("Failed", None, missing, None)
+            if import_error:
+                # As a module-scoped engine's failed import is recorded: the
+                # error line as the message, the traceback in the details.
+                summary = next((line for line in reversed(import_error.splitlines()) if line.strip()), "import failed")
+                backend.transition_run("Failed", None, summary, {"traceback": import_error})
+            else:
+                backend.transition_run("Failed", None, missing, None)
             return
         try:
             values = flow.coerce(dict(work.get("parameters") or {}))
@@ -267,6 +273,16 @@ def main(argv: list[str] | None = None) -> int:
                 error = _import_for(work)
                 if error:
                     print(f"cereyan engine: {error}", file=sys.stderr)
+                    # The module's flows show the error, as they do when a
+                    # module-scoped engine cannot import its module. This
+                    # engine carries on, and fails only the run it was given.
+                    try:
+                        client.post("/api/engine/failed", json.dumps({
+                            "engine_id": args.engine_id, "source_dir": source_dir, "module": work.get("module") or "",
+                            "isolated": isolated, "nice": nice, "traceback": error, "module_only": True,
+                        }))
+                    except Exception:  # noqa: BLE001 - the run still fails with the traceback
+                        pass
                 execute_work(client, work, None, error)
             else:
                 execute_work(client, work, module)

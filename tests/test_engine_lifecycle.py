@@ -193,7 +193,7 @@ def test_an_engine_told_to_exit_hears_why(isolated_home, tmp_path):
     d.mkdir()
     names = ["quiet"]
     write_modules(d, names)
-    (d / "cereyan.toml").write_text("[server]\nengine_max_runs = 1\n")
+    (d / "cereyan.toml").write_text('[server]\nengine_max_runs = 1\nengine_scope = "module"\n')
     srv = start(isolated_home, d, max_engines=1)
     env = dict(os.environ, CEREYAN_LOG="debug", CEREYAN_SERVER=srv.info["url"])
     # Started by hand, so it holds the one processor and takes the run itself.

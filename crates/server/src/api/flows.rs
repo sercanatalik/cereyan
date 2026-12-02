@@ -128,7 +128,19 @@ pub async fn list_flows(
     State(state): State<Arc<AppState>>,
     Query(q): Query<FlowsQuery>,
 ) -> ApiResult<Json<Vec<FlowSummary>>> {
-    Ok(Json(flow_summaries(&state, &q)?))
+    let state = state.clone();
+    super::error::blocking(move || Ok(Json(flow_summaries(&state, &q)?))).await
+}
+
+/// Every flow by name alone: what the sidebar, the scope picker and the
+/// command palette list. The full list carries each flow's options, schema,
+/// schedules, health and recent runs, and reads forty runs a flow to build them.
+#[utoipa::path(get, path = "/api/flows/names", responses((status = 200, body = Vec<cereyan_store::FlowName>)))]
+pub async fn flow_names(
+    State(state): State<Arc<AppState>>,
+) -> ApiResult<Json<Vec<cereyan_store::FlowName>>> {
+    let state = state.clone();
+    super::error::blocking(move || Ok(Json(state.store.flow_name_list()?))).await
 }
 
 /// The body of [`list_flows`], as a plain function.
@@ -211,6 +223,11 @@ pub async fn get_flow(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<FlowSummary>> {
+    let state = state.clone();
+    super::error::blocking(move || get_flow_blocking(&state, id)).await
+}
+
+fn get_flow_blocking(state: &Arc<AppState>, id: i64) -> ApiResult<Json<FlowSummary>> {
     let flow = state
         .store
         .get_flow(id)?
@@ -250,7 +267,7 @@ pub async fn get_flow(
         )
         .unwrap_or_default();
     Ok(Json(summarize(
-        &state,
+        state,
         flow,
         &options,
         flow_triggers,
@@ -694,6 +711,7 @@ pub(crate) mod list_flows_tests {
         }
         let config: crate::ServeConfig = serde_json::from_value(serde_json::json!({
             "home": home.to_string_lossy(),
+            "engine_scope": "module",
         }))
         .unwrap();
         let (_tx, rx) = tokio::sync::watch::channel(false);

@@ -19,7 +19,6 @@ use crate::Result;
 
 pub type Reply<T> = Sender<Result<T>>;
 
-const GROUP_COMMIT_WINDOW: Duration = Duration::from_millis(5);
 const MAX_BATCH: usize = 8_192;
 
 #[derive(Debug, Clone, Default)]
@@ -580,11 +579,6 @@ pub enum WriteCommand {
         flow_ids: Vec<i64>,
         reply: Reply<DeletedCounts>,
     },
-    /// Write a consistent copy of the database to `path`; runs outside any transaction.
-    BackupTo {
-        path: String,
-        reply: Reply<()>,
-    },
     /// Delete the history, or everything but what the live flows registered from code.
     Reset {
         scope: ResetScope,
@@ -600,10 +594,7 @@ pub enum WriteCommand {
 impl WriteCommand {
     /// `VACUUM` in either form cannot run inside a transaction.
     fn outside_transaction(&self) -> bool {
-        matches!(
-            self,
-            WriteCommand::BackupTo { .. } | WriteCommand::Vacuum(_)
-        )
+        matches!(self, WriteCommand::Vacuum(_))
     }
 }
 
@@ -665,8 +656,6 @@ pub fn run(
     commits: Arc<AtomicU64>,
     stats: Arc<CommitStats>,
 ) {
-    let mut last_commit = Instant::now() - GROUP_COMMIT_WINDOW;
-    let mut last_was_batch = false;
     loop {
         let first = match rx.recv() {
             Ok(c) => c,
@@ -679,17 +668,13 @@ pub fn run(
                 Err(_) => break,
             }
         }
-        // Under load, coalesce into at most one commit per window.
-        if batch.len() > 1 || last_was_batch {
-            let deadline = last_commit + GROUP_COMMIT_WINDOW;
-            while batch.len() < MAX_BATCH && Instant::now() < deadline {
-                match rx.recv_deadline(deadline) {
-                    Ok(c) => batch.push(c),
-                    Err(_) => break,
-                }
-            }
-        }
-        last_was_batch = batch.len() > 1;
+        // That is the whole of group commit: whatever queued while the last
+        // transaction was being committed goes into this one. The writer does
+        // not wait for more. It used to hold a commit until a 5 ms window
+        // closed whenever two callers were writing at once; a caller waits for
+        // its commit before its next write, so each of the fifteen or so
+        // writes of a short run took the full window, and four engines ran
+        // fewer runs a second between them than one did alone.
 
         // Acks settled with the outcome of their transaction, in order.
         let mut settled: Vec<(Ack, Option<String>)> = Vec::with_capacity(batch.len());
@@ -707,19 +692,28 @@ pub fn run(
                     let err = commit(&conn, &commits, &stats);
                     settled.extend(group.drain(..).map(|a| (a, err.clone())));
                 }
-                settled.push((execute(&conn, cmd), None));
+                let ack = execute(&conn, cmd);
+                settle_task_totals(&conn, ack.failed);
+                settled.push((ack, None));
                 in_tx = begin(&conn);
                 continue;
             }
             if !in_tx {
                 // No transaction (BEGIN failed): each statement autocommits.
-                settled.push((execute(&conn, cmd), None));
+                let ack = execute(&conn, cmd);
+                settle_task_totals(&conn, ack.failed);
+                settled.push((ack, None));
                 continue;
             }
             // A savepoint per command keeps a command that fails partway
             // from committing its partial writes with the rest of the group.
             let savepoint = conn.execute_batch("SAVEPOINT cmd").is_ok();
             let ack = execute(&conn, cmd);
+            if !conn.is_autocommit() {
+                settle_task_totals(&conn, ack.failed);
+            } else {
+                settle_task_totals(&conn, true);
+            }
             if conn.is_autocommit() {
                 // SQLite rolled the whole transaction back (SQLITE_FULL,
                 // IOERR, ...): nothing in this group was written.
@@ -742,7 +736,6 @@ pub fn run(
             let err = commit(&conn, &commits, &stats);
             settled.extend(group.drain(..).map(|a| (a, err.clone())));
         }
-        last_commit = Instant::now();
         for (ack, err) in settled {
             (ack.send)(err.as_deref());
         }
@@ -1149,9 +1142,11 @@ fn execute(conn: &Connection, cmd: WriteCommand) -> Ack {
         ),
         WriteCommand::ClearCheckpointsBefore { before, reply } => ack(reply, {
             let cleared = conn.execute(
-                "UPDATE task_run SET result_ref = NULL WHERE result_ref IS NOT NULL AND run_id IN (
-                    SELECT id FROM run WHERE end_time IS NOT NULL AND end_time < ?1
-                    AND state_type IN ('Completed', 'Failed', 'Cancelled', 'Crashed'))",
+                // Walks the task runs that still hold a checkpoint (a partial
+                // index of only those) and looks up each one's run, instead of
+                // every finished run and its task runs: an hourly pass with
+                // nothing left to clear then reads next to nothing.
+                CLEAR_CHECKPOINTS_SQL,
                 params![before],
             );
             cleared.map_err(StoreError::from)
@@ -1295,7 +1290,16 @@ fn execute(conn: &Connection, cmd: WriteCommand) -> Ack {
                 Err(StoreError::Invalid(format!("retention does not apply to {table}")))
             } else {
                 conn.execute(
-                    &format!("DELETE FROM {table} WHERE id IN (SELECT id FROM {table} WHERE {col} < ?1 ORDER BY id LIMIT ?2)"),
+                    // Only the oldest `limit` rows are read. Ids rise with time, so
+                    // what has expired is at the head of the table; without the
+                    // inner limit a pass that finds nothing old enough reads every
+                    // row to learn that, inside the writer. A row stamped earlier
+                    // than its neighbours waits until it reaches the head.
+                    &format!(
+                        "DELETE FROM {table} WHERE id IN (
+                             SELECT id FROM (SELECT id, {col} AS stamp FROM {table} ORDER BY id LIMIT ?2)
+                             WHERE stamp < ?1)"
+                    ),
                     params![before, limit],
                 )
                 .map_err(Into::into)
@@ -1396,12 +1400,6 @@ fn execute(conn: &Connection, cmd: WriteCommand) -> Ack {
             reply,
         } => ack(reply, delete_flow_rows(conn, rows, &flow_ids, limit)),
         WriteCommand::DeleteFlows { flow_ids, reply } => ack(reply, delete_flows(conn, &flow_ids)),
-        WriteCommand::BackupTo { path, reply } => ack(
-            reply,
-            conn.execute("VACUUM INTO ?1", params![path])
-                .map(|_| ())
-                .map_err(Into::into),
-        ),
         WriteCommand::Reset {
             scope,
             live_flows,
@@ -1511,12 +1509,14 @@ fn create_task_run(conn: &Connection, t: &CreateTaskRun) -> Result<(i64, Id)> {
     let id = t.external_id.unwrap_or_else(new_id);
     // Use RETURNING id to get the row ID directly from the INSERT.
     // If ON CONFLICT DO NOTHING skips the insert, fall back to SELECT.
-    let row_id: i64 = conn
-        .query_row(
+    let inserted: Option<i64> = conn
+        .prepare_cached(
             "INSERT INTO task_run (external_id, run_id, name, task_key, dynamic_key, created_at, parents, pass)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT (external_id) DO NOTHING
              RETURNING id",
+        )?
+        .query_row(
             params![
                 id.as_bytes().as_slice(),
                 t.run_id,
@@ -1529,16 +1529,20 @@ fn create_task_run(conn: &Connection, t: &CreateTaskRun) -> Result<(i64, Id)> {
             ],
             |r| r.get(0),
         )
-        .optional()?
-        .unwrap_or_else(|| {
-            // Conflict was ignored: fetch the existing row's id.
-            conn.query_row(
-                "SELECT id FROM task_run WHERE external_id = ?1",
-                params![id.as_bytes().as_slice()],
-                |r| r.get(0),
-            )
-            .unwrap_or(0)
-        });
+        .optional()?;
+    if inserted.is_some() {
+        // A new task run has no state yet, which reads as Pending.
+        task_total("Pending", 1);
+    }
+    let row_id: i64 = inserted.unwrap_or_else(|| {
+        // Conflict was ignored: fetch the existing row's id.
+        conn.query_row(
+            "SELECT id FROM task_run WHERE external_id = ?1",
+            params![id.as_bytes().as_slice()],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    });
     if t.once && row_id != 0 {
         conn.execute(
             "INSERT OR IGNORE INTO task_run_once (task_run_id) VALUES (?1)",
@@ -1555,24 +1559,6 @@ enum Table {
 }
 
 impl Table {
-    fn main(self) -> &'static str {
-        match self {
-            Table::Run => "run",
-            Table::TaskRun => "task_run",
-        }
-    }
-    fn history(self) -> &'static str {
-        match self {
-            Table::Run => "run_state",
-            Table::TaskRun => "task_run_state",
-        }
-    }
-    fn fk(self) -> &'static str {
-        match self {
-            Table::Run => "run_id",
-            Table::TaskRun => "task_run_id",
-        }
-    }
     fn not_found(self) -> &'static str {
         match self {
             Table::Run => "run",
@@ -1580,6 +1566,80 @@ impl Table {
         }
     }
 }
+
+pub(crate) const CLEAR_CHECKPOINTS_SQL: &str = "UPDATE task_run SET result_ref = NULL WHERE id IN (
+        SELECT t.id FROM task_run t INDEXED BY task_run_checkpoint CROSS JOIN run r
+        WHERE t.result_ref IS NOT NULL AND r.id = t.run_id
+          AND r.end_time IS NOT NULL AND r.end_time < ?1
+          AND r.state_type IN ('Completed', 'Failed', 'Cancelled', 'Crashed'))";
+
+/// The prefix of a checkpoint reference that carries the result itself.
+pub const INLINE_REF: &str = "inline:";
+
+thread_local! {
+    /// Changes to `task_run_total` made by the command being executed on this
+    /// writer thread: state name to the change in its count. The writer applies
+    /// them when the command succeeds and drops them when it fails, so the
+    /// table moves with the rows it counts. A report of thousands of
+    /// transitions leaves a handful of entries here.
+    static TASK_TOTALS: std::cell::RefCell<HashMap<String, i64>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+fn task_total(state_name: &str, delta: i64) {
+    TASK_TOTALS.with(|t| {
+        let mut t = t.borrow_mut();
+        match t.get_mut(state_name) {
+            Some(n) => *n += delta,
+            None => {
+                t.insert(state_name.to_string(), delta);
+            }
+        }
+    });
+}
+
+/// Write the pending task-run totals of a command that succeeded, or forget
+/// those of one that failed. Called inside the command's savepoint.
+fn settle_task_totals(conn: &Connection, failed: bool) {
+    let deltas = TASK_TOTALS.with(|t| std::mem::take(&mut *t.borrow_mut()));
+    if failed || deltas.is_empty() {
+        return;
+    }
+    let Ok(mut stmt) = conn.prepare_cached(
+        "INSERT INTO task_run_total (state_name, n) VALUES (?1, ?2)
+         ON CONFLICT (state_name) DO UPDATE SET n = n + excluded.n",
+    ) else {
+        return;
+    };
+    for (name, delta) in deltas {
+        if delta != 0 {
+            let _ = stmt.execute(params![name, delta]);
+        }
+    }
+}
+
+const SQL_READ_RUN_STATE: &str =
+    "SELECT state_type, state_name, state_message, state_details, state_timestamp,
+            failure_count, crash_count, start_time, end_time, total_run_time
+     FROM run WHERE id = ?1";
+const SQL_READ_TASK_RUN_STATE: &str =
+    "SELECT state_type, state_name, state_message, state_details, state_timestamp,
+            failure_count, crash_count, start_time, end_time, total_run_time
+     FROM task_run WHERE id = ?1";
+const SQL_WRITE_RUN_STATE: &str =
+    "UPDATE run SET state_type = ?1, state_name = ?2, state_message = ?3, state_details = ?4,
+            state_timestamp = ?5, failure_count = ?6, crash_count = ?7,
+            start_time = ?8, end_time = ?9, total_run_time = ?10
+     WHERE id = ?11";
+const SQL_WRITE_TASK_RUN_STATE: &str =
+    "UPDATE task_run SET state_type = ?1, state_name = ?2, state_message = ?3, state_details = ?4,
+            state_timestamp = ?5, failure_count = ?6, crash_count = ?7,
+            start_time = ?8, end_time = ?9, total_run_time = ?10
+     WHERE id = ?11";
+const SQL_RUN_HISTORY: &str =
+    "INSERT INTO run_state (run_id, type, name, message, details, timestamp) VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+const SQL_TASK_RUN_HISTORY: &str =
+    "INSERT INTO task_run_state (task_run_id, type, name, message, details, timestamp) VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
 
 /// Apply the shared transition rules and record the accepted state.
 fn transition(
@@ -1589,14 +1649,19 @@ fn transition(
     state: State,
     force: bool,
 ) -> Result<State> {
-    let sql = format!(
-        "SELECT state_type, state_name, state_message, state_details, state_timestamp,
-                failure_count, crash_count, start_time, end_time, total_run_time
-         FROM {} WHERE id = ?1",
-        table.main()
-    );
+    // Fixed text per table, compiled once per connection: this runs for every
+    // transition of every run and task run.
+    let (read, write, history) = match table {
+        Table::Run => (SQL_READ_RUN_STATE, SQL_WRITE_RUN_STATE, SQL_RUN_HISTORY),
+        Table::TaskRun => (
+            SQL_READ_TASK_RUN_STATE,
+            SQL_WRITE_TASK_RUN_STATE,
+            SQL_TASK_RUN_HISTORY,
+        ),
+    };
     let row = conn
-        .query_row(&sql, params![id], |r| {
+        .prepare_cached(read)?
+        .query_row(params![id], |r| {
             Ok((
                 state_from_columns(r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?),
                 cereyan_core::rules::RunCounters {
@@ -1621,75 +1686,76 @@ fn transition(
         })?;
     counters.apply(&accepted);
 
-    let details = serde_json::to_string(&accepted.details)?;
-    let sql = format!(
-        "UPDATE {} SET state_type = ?1, state_name = ?2, state_message = ?3, state_details = ?4,
-                state_timestamp = ?5, failure_count = ?6, crash_count = ?7,
-                start_time = ?8, end_time = ?9, total_run_time = ?10
-         WHERE id = ?11",
-        table.main()
-    );
-    conn.execute(
-        &sql,
-        params![
-            accepted.state_type.as_str(),
-            accepted.name,
-            accepted.message,
-            details,
-            accepted.timestamp,
-            counters.failure_count as i64,
-            counters.crash_count as i64,
-            counters.start_time,
-            counters.end_time,
-            counters.total_run_time,
-            id
-        ],
-    )?;
     // A Completed task run reporting `checkpoint` in its details is the engine
-    // saying where the result lives; the columns are what replay reads.
+    // saying where the result lives; the columns are what replay reads. A small
+    // result arrives inside the reference itself (`inline:...`): that goes to
+    // the column only, and the details keep a marker, so the bytes are stored
+    // once and do not ride along wherever a state is shown.
+    let mut accepted = accepted;
+    let mut checkpoint: Option<(String, String)> = None;
     if table == Table::TaskRun {
         if let Some(cp) = accepted
             .details
-            .get("checkpoint")
-            .and_then(|c| c.as_object())
+            .get_mut("checkpoint")
+            .and_then(|c| c.as_object_mut())
         {
-            if let (Some(reference), Some(hash)) = (
-                cp.get("result_ref").and_then(|v| v.as_str()),
-                cp.get("input_hash").and_then(|v| v.as_str()),
-            ) {
-                conn.execute(
-                    "UPDATE task_run SET result_ref = ?1, input_hash = ?2 WHERE id = ?3",
-                    params![reference, hash, id],
-                )?;
+            let reference = cp
+                .get("result_ref")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let hash = cp
+                .get("input_hash")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            if let (Some(reference), Some(hash)) = (reference, hash) {
+                if reference.starts_with(INLINE_REF) {
+                    cp.insert("result_ref".into(), Value::String("inline".into()));
+                }
+                checkpoint = Some((reference, hash));
             }
         }
     }
-    let sql = format!(
-        "INSERT INTO {} ({}, type, name, message, details, timestamp) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        table.history(),
-        table.fk()
-    );
-    conn.execute(
-        &sql,
-        params![
-            id,
-            accepted.state_type.as_str(),
-            accepted.name,
-            accepted.message,
-            details,
-            accepted.timestamp
-        ],
-    )?;
+
+    let details = serde_json::to_string(&accepted.details)?;
+    conn.prepare_cached(write)?.execute(params![
+        accepted.state_type.as_str(),
+        accepted.name,
+        accepted.message,
+        details,
+        accepted.timestamp,
+        counters.failure_count as i64,
+        counters.crash_count as i64,
+        counters.start_time,
+        counters.end_time,
+        counters.total_run_time,
+        id
+    ])?;
+    if table == Table::TaskRun {
+        let before = current.as_ref().map_or("Pending", |s| s.name.as_str());
+        if before != accepted.name {
+            task_total(before, -1);
+            task_total(&accepted.name, 1);
+        }
+    }
+    if let Some((reference, hash)) = checkpoint {
+        conn.prepare_cached("UPDATE task_run SET result_ref = ?1, input_hash = ?2 WHERE id = ?3")?
+            .execute(params![reference, hash, id])?;
+    }
+    conn.prepare_cached(history)?.execute(params![
+        id,
+        accepted.state_type.as_str(),
+        accepted.name,
+        accepted.message,
+        details,
+        accepted.timestamp
+    ])?;
     Ok(accepted)
 }
 
 fn task_run_id_by_external(conn: &Connection, ext: &Id) -> Result<Option<i64>> {
     Ok(conn
-        .query_row(
-            "SELECT id FROM task_run WHERE external_id = ?1",
-            params![ext.as_bytes().as_slice()],
-            |r| r.get(0),
-        )
+        .prepare_cached("SELECT id FROM task_run WHERE external_id = ?1")?
+        .query_row(params![ext.as_bytes().as_slice()], |r| r.get(0))
         .optional()?)
 }
 
@@ -1773,20 +1839,23 @@ fn apply_report(conn: &Connection, run_id: i64, events: Vec<ReportEvent>) -> Res
     let mut touched: Vec<Id> = Vec::new();
     let mut before: HashMap<Id, Option<String>> = HashMap::new();
     let remember_before =
-        |conn: &Connection, ext: &Id, before: &mut HashMap<Id, Option<String>>| {
-            if !before.contains_key(ext) {
-                let prev: Option<String> = conn
-                    .query_row(
-                        "SELECT state_type FROM task_run WHERE external_id = ?1",
-                        params![ext.as_bytes().as_slice()],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .ok()
-                    .flatten()
-                    .flatten();
-                before.insert(*ext, prev);
+        // True the first time a task run is seen in this report: `before`
+        // doubles as the set of task runs the report touched.
+        |conn: &Connection, ext: &Id, before: &mut HashMap<Id, Option<String>>| -> bool {
+            if before.contains_key(ext) {
+                return false;
             }
+            let prev: Option<String> = conn
+                .prepare_cached("SELECT state_type FROM task_run WHERE external_id = ?1")
+                .and_then(|mut stmt| {
+                    stmt.query_row(params![ext.as_bytes().as_slice()], |r| r.get(0))
+                        .optional()
+                })
+                .ok()
+                .flatten()
+                .flatten();
+            before.insert(*ext, prev);
+            true
         };
     for event in events {
         if event.seq() <= last_seq {
@@ -1808,7 +1877,9 @@ fn apply_report(conn: &Connection, run_id: i64, events: Vec<ReportEvent>) -> Res
                     once,
                     ..
                 } => {
-                    remember_before(conn, external_id, &mut before);
+                    if remember_before(conn, external_id, &mut before) {
+                        touched.push(*external_id);
+                    }
                     let (row_id, _) = create_task_run(
                         conn,
                         &CreateTaskRun {
@@ -1823,9 +1894,6 @@ fn apply_report(conn: &Connection, run_id: i64, events: Vec<ReportEvent>) -> Res
                         },
                     )?;
                     ext_cache.insert(*external_id, Some(row_id));
-                    if !touched.contains(external_id) {
-                        touched.push(*external_id);
-                    }
                 }
                 ReportEvent::TaskRunTransition {
                     external_id,
@@ -1833,7 +1901,9 @@ fn apply_report(conn: &Connection, run_id: i64, events: Vec<ReportEvent>) -> Res
                     force,
                     ..
                 } => {
-                    remember_before(conn, external_id, &mut before);
+                    if remember_before(conn, external_id, &mut before) {
+                        touched.push(*external_id);
+                    }
                     let row_id = match ext_cache.get(external_id) {
                         Some(Some(id)) => *id,
                         _ => match task_run_id_by_external(conn, external_id)? {
@@ -1855,9 +1925,6 @@ fn apply_report(conn: &Connection, run_id: i64, events: Vec<ReportEvent>) -> Res
                             // proposal); the stored state wins.
                         }
                         Err(e) => return Err(e),
-                    }
-                    if !touched.contains(external_id) {
-                        touched.push(*external_id);
                     }
                 }
                 ReportEvent::Logs { logs, .. } => {
@@ -1963,7 +2030,8 @@ fn apply_report(conn: &Connection, run_id: i64, events: Vec<ReportEvent>) -> Res
     let sql = format!("SELECT {TASK_RUN_COLUMNS} FROM {TASK_RUN_FROM} WHERE t.external_id = ?1");
     for ext in touched {
         if let Some(t) = conn
-            .query_row(&sql, params![ext.as_bytes().as_slice()], task_run_from_row)
+            .prepare_cached(&sql)?
+            .query_row(params![ext.as_bytes().as_slice()], task_run_from_row)
             .optional()?
         {
             let prev = before.get(&ext).cloned().flatten();
@@ -1991,6 +2059,12 @@ const TERMINAL: &str = "'Completed', 'Failed', 'Cancelled', 'Crashed'";
 /// a flow always keeps that much finished history whatever is running. The schema cascades from `run` to task
 /// runs, states, logs, events, artifacts and the effect journal; the `run.input`
 /// answer and the `run.effects` seed are kv rows and go explicitly.
+///
+/// The candidates are read in id order, so the batch limit ends the read: the
+/// unary `+` keeps the planner from choosing a state index, which would have
+/// it collect every finished run and sort them before the limit applied. Ids
+/// rise with creation time and a run ends after it is created, so the read
+/// also stops at the first run created too recently for either limit.
 fn delete_expired_runs(
     conn: &Connection,
     before: i64,
@@ -2000,7 +2074,9 @@ fn delete_expired_runs(
 ) -> Result<Vec<(i64, i64, String)>> {
     let sql = format!(
         "SELECT r.id, r.flow_id, r.state_type FROM run r
-         WHERE r.state_type IN ({TERMINAL})
+         WHERE r.id < COALESCE((SELECT y.id FROM run y WHERE y.created_at >= MAX(?1, ?2)
+                                ORDER BY y.id LIMIT 1), 9223372036854775807)
+           AND +r.state_type IN ({TERMINAL})
            AND COALESCE(r.end_time, r.state_timestamp, r.created_at)
                < CASE WHEN r.state_type IN ('Failed', 'Crashed') THEN ?2 ELSE ?1 END
            AND (r.backfill_id IS NULL OR NOT EXISTS (
@@ -2141,6 +2217,7 @@ fn reset(conn: &Connection, scope: ResetScope, live_flows: &[i64]) -> Result<Del
          DELETE FROM task_run_state;
          DELETE FROM artifact;
          DELETE FROM task_run;
+         DELETE FROM task_run_total;
          DELETE FROM run_state;
          DELETE FROM rule_firing;
          DELETE FROM expectation;
@@ -2420,17 +2497,14 @@ fn append_event(conn: &Connection, e: &NewEvent) -> Result<(Event, Id)> {
 /// The run resource and its flow id, for engine-reported custom events.
 fn run_resource(conn: &Connection, run_id: i64) -> Result<(cereyan_core::Resource, Option<i64>)> {
     let row = conn
-        .query_row(
-            "SELECT external_id, name, flow_id FROM run WHERE id = ?1",
-            params![run_id],
-            |r| {
-                Ok((
-                    r.get::<_, Vec<u8>>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                ))
-            },
-        )
+        .prepare_cached("SELECT external_id, name, flow_id FROM run WHERE id = ?1")?
+        .query_row(params![run_id], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })
         .optional()?;
     match row {
         Some((blob, name, flow_id)) => Ok((
@@ -2450,8 +2524,10 @@ fn run_resource(conn: &Connection, run_id: i64) -> Result<(cereyan_core::Resourc
 /// Related resources of a run: its flow and its tags.
 fn run_related(conn: &Connection, run_id: i64) -> Result<Vec<cereyan_core::Resource>> {
     let row = conn
-        .query_row(
+        .prepare_cached(
             "SELECT f.name, f.project, r.tags FROM run r JOIN flow f ON f.id = r.flow_id WHERE r.id = ?1",
+        )?
+        .query_row(
             params![run_id],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
         )

@@ -135,16 +135,27 @@ _local_lock = __import__("threading").Lock()
 
 
 class StoreBackend(Backend):
-    """Direct writes under the advisory lock."""
+    """Writes to the store under the advisory lock, with no server.
+
+    Task-run creations, transitions and log lines are buffered and applied to the
+    store as a report, the way the server applies an engine's: one write for
+    many events instead of one each. Everything else (the run's own states, the
+    events and artifacts a flow makes, task state) is written directly, after the
+    buffer: ``_sync`` runs first in every such method, so writes keep their
+    order and a read sees the run's own task runs.
+    """
 
     offline = True
 
-    def __init__(self, store: _core.Store, run_id: int, batch_size: int = 200) -> None:
+    def __init__(self, store: _core.Store, run_id: int) -> None:
         self.store = store
         self.run_id = run_id
-        self.batch_size = batch_size
-        self._rows: dict[str, int] = {}
-        self._logs: list[tuple[int, int | None, int, str, int, str]] = []
+        self._reporter = _core.LocalReporter(store, run_id)
+
+    def _sync(self) -> None:
+        """Write what is buffered, so the store holds everything reported so far."""
+        if self._reporter.pending():
+            self._reporter.flush()
 
     def acquire_resources(self, resources: dict, logger):
         # Offline there is one process: resources are local semaphores.
@@ -172,6 +183,7 @@ class StoreBackend(Backend):
     }
 
     def transition_run(self, state_type, name=None, message=None, details=None) -> dict:
+        self._sync()
         try:
             state = json.loads(self.store.transition(self.run_id, state_type, name, message, _details(details)))
         except _core.TransitionRejected as exc:
@@ -189,57 +201,57 @@ class StoreBackend(Backend):
         return state
 
     def lineage(self) -> str | None:
+        self._sync()
         return self.store.lineage(self.run_id)
 
     def in_doubt(self) -> list[str]:
+        self._sync()
         return json.loads(self.store.in_doubt(self.run_id))
 
-    def create_task_run(self, name, task_key, dynamic_key, parents=None, pass_=0, once=False):
-        row_id, external_id = self.store.create_task_run(self.run_id, name, task_key, dynamic_key, list(parents or []),
-                                                         pass_, once)
-        self._rows[external_id] = row_id
-        return external_id, row_id
+    def report_ahead(self) -> bool:
+        # A `once` task's start has to be in the store before its body runs.
+        self.flush()
+        return True
 
-    _TASK_EVENTS = {("Completed", "Skipped"): "task_run.skipped", ("Completed", "Cached"): "task_run.cached",
-                    ("Completed", "Replayed"): "task_run.replayed", ("Completed", "Recovered"): "task_run.recovered",
-                    "Running": "task_run.running", "Completed": "task_run.completed", "Failed": "task_run.failed"}
+    def create_task_run(self, name, task_key, dynamic_key, parents=None, pass_=0, once=False):
+        external_id = _core.new_id()
+        self._reporter.task_run_created(external_id, name, task_key, dynamic_key, list(parents or []), pass_, once)
+        return external_id, None
 
     def checkpoints(self) -> dict[str, dict]:
+        self._sync()
         return {c["dynamic_key"]: c for c in json.loads(self.store.checkpoints(self.run_id))}
 
     def effects(self) -> list[dict]:
+        self._sync()
         return json.loads(self.store.effects(self.run_id))
 
     def task_state_get(self, scope, key):
+        self._sync()
         return self.store.task_state_get(self.run_id, scope, key)
 
     def task_state_set(self, scope, key, value_json, effect=None):
+        self._sync()
         self.store.task_state_set(self.run_id, scope, key, value_json, _mark(effect))
 
     def task_state_delete(self, scope, key):
+        self._sync()
         return self.store.task_state_delete(self.run_id, scope, key)
 
     def task_state_list(self):
+        self._sync()
         return json.loads(self.store.task_state_list(self.run_id))
 
     def transition_task_run(self, external_id, state_type, name=None, message=None, details=None) -> dict:
-        row_id = self._rows[external_id]
-        state = json.loads(self.store.transition_task_run(row_id, state_type, name, message, _details(details)))
-        event = self._TASK_EVENTS.get((state["type"], state["name"])) or self._TASK_EVENTS.get(state["type"])
-        if event and state["name"] not in ("Retrying", "AwaitingRetry"):
-            self.store.append_event(
-                event, json.dumps({"state": state["name"], "task_run": external_id}), self.run_id, None,
-                json.dumps({"kind": "task_run", "id": external_id, "name": ""}),
-            )
-        return state
+        # Buffered; the store applies the transition rules, and records the
+        # task run's event, when the buffer is written.
+        return json.loads(self._reporter.task_run_transition(external_id, state_type, name, message, _details(details)))
 
     def log(self, task_run_external_id, level, logger, timestamp, message) -> None:
-        row_id = self._rows.get(task_run_external_id) if task_run_external_id else None
-        self._logs.append((self.run_id, row_id, level, logger, timestamp, message))
-        if len(self._logs) >= self.batch_size:
-            self.flush_logs()
+        self._reporter.log(task_run_external_id, level, logger, timestamp, message)
 
     def emit_event(self, name, payload_json, task_run_external_id, resource, effect=None):
+        self._sync()
         self.store.append_event(name, payload_json, self.run_id, None, json.dumps(resource) if resource else None,
                                 task_run_external_id, _mark(effect))
         from ..rules import evaluate_offline
@@ -247,20 +259,20 @@ class StoreBackend(Backend):
         evaluate_offline(self.store, name)
 
     def set_attributes(self, patch_json, effect=None):
+        self._sync()
         self.store.set_run_attributes(self.run_id, patch_json, _mark(effect))
 
     def artifact(self, kind, data_json, key, task_run_external_id, effect=None):
-        row_id = self._rows.get(task_run_external_id) if task_run_external_id else None
+        self._sync()
+        row_id = self.store.task_run_row_id(task_run_external_id) if task_run_external_id else None
         aid = self.store.upsert_artifact(self.run_id, kind, data_json, key, row_id, _mark(effect))
         return str(aid)
 
     def flush_logs(self) -> None:
-        if self._logs:
-            batch, self._logs = self._logs, []
-            self.store.append_logs(batch)
+        self._sync()
 
     def flush(self) -> None:
-        self.flush_logs()
+        self._sync()
         self.store.flush()
 
     def close(self) -> None:

@@ -83,6 +83,16 @@ The MCP endpoint (`POST /mcp`) is not part of the OpenAPI document; see [MCP too
 |---|---|
 | 200 | [`FlowSummary`](#flowsummary)[] (application/json) |
 
+### `GET /api/flows/names`
+
+Every flow by name alone: what the sidebar, the scope picker and the
+command palette list. The full list carries each flow's options, schema,
+schedules, health and recent runs, and reads forty runs a flow to build them.
+
+| Status | Body |
+|---|---|
+| 200 | [`FlowName`](#flowname)[] (application/json) |
+
 ### `GET /api/flows/{id}`
 
 | Parameter | In | Type | Required | Description |
@@ -258,6 +268,21 @@ The MCP endpoint (`POST /mcp`) is not part of the OpenAPI document; see [MCP too
 | 404 | no body |
 | 422 | no body |
 
+### `GET /api/runs/summary`
+
+| Parameter | In | Type | Required | Description |
+|---|---|---|---|---|
+| `start_after` | query | integer or null (int64) | no | Runs that began at or after this time (microseconds UTC). Without it the summary covers every run, and its range starts at the earliest. |
+| `end` | query | integer or null (int64) | no | The end of the range the histogram covers; now when absent. |
+| `bins` | query | integer or null | no | Equal parts of the range the histogram counts in; 24 when absent, at most 240. |
+| `project` | query | string or null | no |  |
+| `group` | query | string or null | no | The resolved group: the one the flow declared, else its project. |
+| `tags` | query | string or null | no | Tags a run must carry, separated by commas. |
+
+| Status | Body |
+|---|---|
+| 200 | [`RunSummary`](#runsummary) (application/json) |
+
 ### `GET /api/runs/{id}`
 
 | Parameter | In | Type | Required | Description |
@@ -366,6 +391,8 @@ and crash reruns, in creation order.
 | `level` | query | string or null | no | Minimum level: a Python numeric level or DEBUG, INFO, WARNING, ERROR, CRITICAL. |
 | `search` | query | string or null | no |  |
 | `limit` | query | integer or null | no |  |
+| `order` | query | string or null | no | `desc` reads the log from its end, newest line first; `asc`, the default, from its start. |
+| `before` | query | integer or null (int64) | no | Return rows with id less than this: the cursor of a log read with `order=desc`. |
 
 | Status | Body |
 |---|---|
@@ -539,6 +566,8 @@ passes is found without pausing again.
 | `level` | query | string or null | no | Minimum level: a Python numeric level or DEBUG, INFO, WARNING, ERROR, CRITICAL. |
 | `search` | query | string or null | no |  |
 | `limit` | query | integer or null | no |  |
+| `order` | query | string or null | no | `desc` reads the log from its end, newest line first; `asc`, the default, from its start. |
+| `before` | query | integer or null (int64) | no | Return rows with id less than this: the cursor of a log read with `order=desc`. |
 
 | Status | Body |
 |---|---|
@@ -1714,6 +1743,7 @@ One engine as the Queue page shows it.
 | `id` | string | yes |  |
 | `module` | string | yes | The module the engine has loaded. |
 | `run_id` | integer or null (int64) | no |  |
+| `running_tasks` | array of string | no | The task runs of its run that are running now, by key, a few at most. Filled by `GET /api/queue`, so a page need not read every task run of every executing run to name the ones in progress. |
 | `since_secs` | integer (int64) | yes | Seconds in the current run, or since the engine started when it has none. |
 | `slot` | integer | yes | The processor slot on that host, from 1. |
 | `status` | string | yes | `starting`, `idle`, `running` or `draining`. |
@@ -1811,6 +1841,7 @@ An armed expectation of a proactive rule.
 | `engine_id` | string | yes |  |
 | `isolated` | boolean | no |  |
 | `module` | string | yes |  |
+| `module_only` | boolean | no | Set by an engine that serves a whole project and keeps running: the module's flows are marked with the error, and nothing else happens. The engine fails the one run it was given itself; other modules' runs are untouched, and the engine is not retired. |
 | `nice` | integer (int32) | no |  |
 | `source_dir` | string | yes |  |
 | `traceback` | string | yes |  |
@@ -1845,6 +1876,17 @@ A registered flow. Identity is `(project, name)`.
 | `last_completed_at` | integer or null (int64) | no | When the last Completed run ended, microseconds. |
 | `reasons` | array of string | yes | Why, one sentence per finding; empty for a passing flow. |
 | `status` | string | yes | `PASS`, `WARN`, or `FAIL`. |
+
+### `FlowName`
+
+A flow as a list names it. See [`Store::flow_name_list`].
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `group` | string | yes | The group the flow declared, else its project. |
+| `id` | integer (int64) | yes |  |
+| `name` | string | yes |  |
+| `project` | string | yes |  |
 
 ### `FlowOptions`
 
@@ -2023,7 +2065,8 @@ Type: string.
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `items` | [`Log`](#log)[] | yes |  |
-| `next_cursor` | integer or null (int64) | no |  |
+| `next_cursor` | integer or null (int64) | no | The id to continue from: `after` for a log read oldest first, `before` for one read newest first. Absent on the last page. |
+| `total` | integer or null (int64) | no | How many lines match in all, on a page asked for from an end of the log. |
 
 ### `MessageBody`
 
@@ -2470,6 +2513,32 @@ The run that holds a unique key already, answered instead of a new one.
 | `edges` | [`GraphEdge`](#graphedge)[] | yes |  |
 | `nodes` | [`GraphNode`](#graphnode)[] | yes |  |
 | `run_id` | integer (int64) | yes |  |
+
+### `RunSummary`
+
+What a dashboard shows of the runs in a range, counted over every run in
+it and sent as a few small lists.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `attention` | [`Run`](#run)[] | yes | Runs that are waiting for input, failed, crashed or late, in that order, newest first within each. |
+| `completed` | [`Run`](#run)[] | yes | The newest completed runs. |
+| `counts` | object | yes | Runs in the range by state type. |
+| `end` | integer (int64) | yes |  |
+| `histogram` | [`RunSummaryBin`](#runsummarybin)[] | yes |  |
+| `late` | integer (int64) | yes | Runs in the range that are marked Late. |
+| `running` | [`Run`](#run)[] | yes | Runs executing now. |
+| `start` | integer (int64) | yes |  |
+| `total` | integer (int64) | yes | Runs in the range. |
+
+### `RunSummaryBin`
+
+One bar of the summary's histogram.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `counts` | object | yes | Runs that began in the bin, by state type. |
+| `from` | integer (int64) | yes | Where the bin begins (microseconds UTC). |
 
 ### `RunsLetGo`
 

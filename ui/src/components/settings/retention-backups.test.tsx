@@ -119,6 +119,10 @@ beforeEach(() => {
       return json({ path: "/h/backups/db-20260920-120000.sqlite", backups });
     }
     if (p === "/api/projects") return json([]);
+    if (p === "/api/flows/names")
+      return json(
+        [].map((f: any) => ({ id: f.id, project: f.project, name: f.name, group: f.group ?? f.project })),
+      );
     if (p === "/api/flows") return json([]);
     if (p === "/api/settings/environment")
       return json({

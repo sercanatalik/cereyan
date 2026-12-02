@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { Search as SearchIcon, X } from "lucide-react";
 import { useState } from "react";
@@ -183,6 +183,8 @@ function RunsTab({
       sort,
       cursor,
     ],
+    // The rows stay on screen while the next page or a refresh is on its way.
+    placeholderData: keepPreviousData,
     queryFn: async () =>
       unwrap(
         await api.GET("/api/runs", {
@@ -397,6 +399,7 @@ function TaskRunsTab({ search, project, start }: { search: Search; project?: str
   const [history, setHistory] = useState<number[]>([]);
   const query = useQuery({
     queryKey: ["task-runs", search.state, search.flow, project, search.group, search.q, start, cursor],
+    placeholderData: keepPreviousData,
     queryFn: async () =>
       unwrap(
         await api.GET("/api/task-runs", {

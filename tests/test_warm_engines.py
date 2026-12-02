@@ -49,7 +49,7 @@ def test_a_lane_with_more_modules_than_processors_keeps_its_engines_warm(isolate
     d.mkdir()
     names = [f"m{i}" for i in range(9)]
     write(d, names, free={"m0"})
-    srv = start(isolated_home, d, max_engines=4)
+    srv = start(isolated_home, d, max_engines=4, extra=["--engine-scope", "module"])
     try:
         settings = srv.client._request("GET", "/api/settings")
         if settings["warm_engines"] < 9:
@@ -67,6 +67,34 @@ def test_a_lane_with_more_modules_than_processors_keeps_its_engines_warm(isolate
         assert len(report["engines"]) == 9
         [watcher] = [e for e in report["engines"] if e["module"] == "m0"]
         assert watcher["holds_processor"] is False and watcher["status"] == "running"
+        srv.client.cancel(stream)
+    finally:
+        srv.stop()
+
+
+def test_the_same_lane_on_the_default_scope_shares_a_few_engines(isolated_home, tmp_path):
+    """The same lane with engines that serve the project: the watcher keeps one
+    engine without a processor, and the four processors share the rest."""
+    d = tmp_path / "lane"
+    d.mkdir()
+    names = [f"m{i}" for i in range(9)]
+    write(d, names, free={"m0"})
+    srv = start(isolated_home, d, max_engines=4)
+    try:
+        # One for the watcher, on top of the processors.
+        assert srv.client._request("GET", "/api/settings")["warm_engines"] == 5
+        stream = run(srv, names, "m0", seconds=600.0)
+        srv.wait_run(stream, until=lambda r: r["state"]["type"] == "Running")
+        ids = [run(srv, names, names[1 + i % 8]) for i in range(64)]
+        runs = [srv.wait_run(i, timeout=120) for i in ids]
+        assert all(r["state"]["type"] == "Completed" for r in runs)
+        report = engines(srv)
+        counters = report["counters"]
+        assert counters["exited"]["evicted"] == 0, counters
+        assert counters["spawned"] <= 5, counters
+        assert all(e["module"] == "*" for e in report["engines"]), report["engines"]
+        [watcher] = [e for e in report["engines"] if e["status"] == "running"]
+        assert watcher["holds_processor"] is False
         srv.client.cancel(stream)
     finally:
         srv.stop()

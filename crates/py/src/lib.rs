@@ -2,6 +2,7 @@
 //! cross the boundary so Python never sees Rust structs.
 
 mod client;
+mod local;
 mod server;
 
 use std::sync::Arc;
@@ -31,7 +32,7 @@ create_exception!(
     "A run with the same unique key already exists; the message is its id."
 );
 
-fn to_py(e: StoreError) -> PyErr {
+pub(crate) fn to_py(e: StoreError) -> PyErr {
     match e {
         StoreError::Locked { .. } => StoreLocked::new_err(e.to_string()),
         StoreError::Rejected(reason) => TransitionRejected::new_err(reason),
@@ -420,6 +421,15 @@ impl Store {
         json(&rows)
     }
 
+    /// The row id of a task run, by its external id; None when it is not stored.
+    fn task_run_row_id(&self, py: Python<'_>, external_id: &str) -> PyResult<Option<i64>> {
+        let ext = cereyan_core::Id::parse(external_id)
+            .ok_or_else(|| PyValueError::new_err("bad external id"))?;
+        let store = self.inner.clone();
+        py.detach(move || store.task_run_row_id(&ext))
+            .map_err(to_py)
+    }
+
     /// Record an event. `resource` and `related` are JSON; the run's resource is
     /// filled in when `run_id` is given and `resource` is None.
     #[pyo3(signature = (name, payload="{}", run_id=None, flow_id=None, resource=None, task_run_external_id=None, effect=None))]
@@ -455,7 +465,7 @@ impl Store {
             let mut related = Vec::new();
             let mut flow_id = flow_id;
             if let Some(rid) = run_id {
-                if let Ok(Some(run)) = store.get_run(rid) {
+                if let Ok(Some(run)) = store.get_run_bare(rid) {
                     if resource.kind == "custom" {
                         resource = cereyan_core::Resource {
                             kind: "run".into(),
@@ -898,6 +908,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Store>()?;
     m.add_class::<server::Server>()?;
     m.add_class::<client::Client>()?;
+    m.add_class::<local::LocalReporter>()?;
     m.add_function(wrap_pyfunction!(now_micros, m)?)?;
     m.add_function(wrap_pyfunction!(new_id, m)?)?;
     m.add_function(wrap_pyfunction!(state_types, m)?)?;

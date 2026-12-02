@@ -8,7 +8,7 @@ import { Conversation, hasConversation } from "@/components/conversation";
 import { JsonView } from "@/components/json-view";
 import { KeyValueList } from "@/components/key-value-list";
 import { PausedBanner } from "@/components/paused-banner";
-import { RunLogs, useLogLines } from "@/components/run-logs";
+import { RunLogs } from "@/components/run-logs";
 import { RunHost, Tags } from "@/components/run-table";
 import { Crumb, Page } from "@/components/shell";
 import { StateBadge } from "@/components/state-badge";
@@ -22,6 +22,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { UnderlineTabs } from "@/components/ui/underline-tabs";
+import { useLogCount } from "@/lib/log-lines";
 import { runSummary } from "@/lib/summary/run";
 import { formatDuration, formatTime } from "@/lib/utils";
 
@@ -188,7 +189,7 @@ function RunDetail() {
     enabled: tab === "timeline",
   });
   // The counts on the tab labels share their tabs' caches.
-  const logLines = useLogLines(id, undefined);
+  const logCount = useLogCount(id);
   const artifacts = useQuery({
     queryKey: ["artifacts", "list", { run_id: id }, undefined, ARTIFACT_PAGE],
     queryFn: async () =>
@@ -463,7 +464,7 @@ function RunDetail() {
           <UnderlineTabs
             className="px-6"
             items={[
-              { value: "logs", label: label("Logs", logLines.data?.length) },
+              { value: "logs", label: label("Logs", logCount.data) },
               { value: "timeline", label: label("Timeline", visibleTasks.length || undefined) },
               ...(hasConversation(tasks.data ?? [])
                 ? [{ value: "conversation", label: "Conversation" }]

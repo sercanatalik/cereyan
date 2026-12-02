@@ -101,10 +101,13 @@ def test_identical_tool_calls_differ_by_call_id():
 
 def _units(store):
     """Pass-0 units: name and projected payload, the way the golden fixture records them."""
-    _, tasks = last_run(store)
+    run, tasks = last_run(store)
+    # A task run that is shown says only that a result is kept; the checkpoints
+    # of the run carry the references a replay reads.
+    refs = {c["dynamic_key"]: c["result_ref"] for c in json.loads(store.checkpoints(run["id"]))}
     out = []
     for t in sorted((t for t in tasks if t["pass"] == 0), key=lambda t: t["id"]):
-        ref = t["result_ref"]
+        ref = refs.get(t["dynamic_key"]) if t["result_ref"] else None
         hit, payload = result_store(resolved_home()).read(ref) if ref else (False, None)
         out.append({"dynamic_key": t["dynamic_key"], "payload": _project(payload) if hit else None})
     return out

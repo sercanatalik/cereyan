@@ -1,15 +1,18 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Download, X } from "lucide-react";
-import { Fragment, useEffect, useRef, useState } from "react";
-import { api, type Log, unwrap } from "@/api/client";
+import { Fragment, memo, useEffect, useRef, useState } from "react";
+import type { Log } from "@/api/client";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
-import { useLiveEvent } from "@/lib/live";
+import { useLogLines } from "@/lib/log-lines";
 import { cn, levelName } from "@/lib/utils";
 
-/** Pages fetched at most per load, a thousand lines each. */
-const MAX_PAGES = 20;
+export { useLogLines } from "@/lib/log-lines";
+
+/** Lines drawn at first, and added each time earlier ones are asked for. */
+const WINDOW = 500;
+/** How long the search box waits after a key before it asks the server. */
+const SEARCH_PAUSE_MS = 300;
 
 const LEVEL_TEXT: Record<string, string> = {
   DEBUG: "text-muted-foreground",
@@ -31,40 +34,6 @@ const LEVEL_CHIPS = [
   { value: "ERROR", label: "Error", match: (l: number) => l >= 40 },
 ];
 
-/**
- * Every line of a run, or of one task run within it, matching `search`.
- * Refetched whenever the live stream says the run logged something. All
- * levels are fetched (the level slot of the key stays "") so the chips can
- * count each level; the dashboard's log preview shares this key.
- */
-export function useLogLines(runId: number, taskRunId: number | undefined, search = "") {
-  const client = useQueryClient();
-  useLiveEvent("log.appended", (data) => {
-    if (data?.run_id === runId) client.invalidateQueries({ queryKey: ["logs", runId] });
-  });
-  return useQuery({
-    queryKey: ["logs", runId, taskRunId ?? null, "", search],
-    queryFn: async () => {
-      const path = taskRunId === undefined ? "/api/runs/{id}/logs" : "/api/task-runs/{id}/logs";
-      const id = taskRunId ?? runId;
-      const lines: Log[] = [];
-      let after = 0;
-      for (let page = 0; page < MAX_PAGES; page++) {
-        const { items, next_cursor } = unwrap(
-          await api.GET(
-            path as any,
-            { params: { path: { id }, query: { after, limit: 1000, level: "", search } } } as any,
-          ),
-        ) as { items: Log[]; next_cursor?: number | null };
-        lines.push(...items);
-        if (!next_cursor) break;
-        after = next_cursor;
-      }
-      return lines;
-    },
-  });
-}
-
 /** Keeps the end of the list in view while `enabled`, each time `count` changes. */
 function useStickToEnd(count: number, enabled: boolean) {
   const end = useRef<HTMLDivElement>(null);
@@ -74,25 +43,25 @@ function useStickToEnd(count: number, enabled: boolean) {
   return end;
 }
 
+// Made once: a formatter built for every line was most of the time a long log
+// took to draw.
+const TIME = new Intl.DateTimeFormat(undefined, {
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hour12: false,
+});
+const DAY = new Intl.DateTimeFormat(undefined, { day: "2-digit", month: "short", year: "numeric" });
+
 /** "20:27:19.031", local time with milliseconds. */
 export function logTime(micros: number): string {
   const d = new Date(micros / 1000);
-  const hms = d.toLocaleTimeString(undefined, {
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false,
-  });
-  return `${hms}.${String(d.getMilliseconds()).padStart(3, "0")}`;
+  return `${TIME.format(d)}.${String(d.getMilliseconds()).padStart(3, "0")}`;
 }
 
 /** "05 Oct 2026", the local day a line was logged on. */
 export function logDate(micros: number): string {
-  return new Date(micros / 1000).toLocaleDateString(undefined, {
-    day: "2-digit",
-    month: "short",
-    year: "numeric",
-  });
+  return DAY.format(new Date(micros / 1000));
 }
 
 function TaskChip({ label, onClear }: { label: string; onClear?: () => void }) {
@@ -151,7 +120,13 @@ function LevelChips({
 }
 
 /** Lines under a header for each local day they span, time only on each line. */
-function LogTable({ lines, taskKeys }: { lines: Log[]; taskKeys?: Record<number, string> }) {
+const LogTable = memo(function LogTable({
+  lines,
+  taskKeys,
+}: {
+  lines: Log[];
+  taskKeys?: Record<number, string>;
+}) {
   let day = "";
   let firstError = true;
   return (
@@ -201,7 +176,7 @@ function LogTable({ lines, taskKeys }: { lines: Log[]; taskKeys?: Record<number,
       </tbody>
     </table>
   );
-}
+});
 
 /** Saves the lines as text, one per line with the full local timestamp. */
 function download(lines: Log[], name: string) {
@@ -246,15 +221,31 @@ export function RunLogs({
   focusError?: number;
 }) {
   const [level, setLevel] = useState("");
+  // What is typed, and what is asked of the server once the typing pauses.
+  const [typed, setTyped] = useState("");
   const [search, setSearch] = useState("");
+  useEffect(() => {
+    const timer = setTimeout(() => setSearch(typed), SEARCH_PAUSE_MS);
+    return () => clearTimeout(timer);
+  }, [typed]);
   const [follow, setFollow] = useState(true);
   const query = useLogLines(runId, taskRunId, search);
-  const all = query.data ?? [];
+  const all = query.lines;
   const counts = Object.fromEntries(
     LEVEL_CHIPS.map((c) => [c.value, all.filter((l) => c.match(l.level)).length]),
   );
   const chip = LEVEL_CHIPS.find((c) => c.value === level) ?? LEVEL_CHIPS[0];
   const lines = all.filter((l) => chip.match(l.level));
+  // Only the end of the list is drawn; earlier lines join it when asked for.
+  const [shown, setShown] = useState(WINDOW);
+  const drawn = lines.length > shown ? lines.slice(lines.length - shown) : lines;
+  const hidden = lines.length - drawn.length;
+  const total = query.data?.total ?? all.length;
+  const more = hidden > 0 || !!query.data?.earlier;
+  const showEarlier = () => {
+    if (hidden > 0) setShown((n) => n + WINDOW);
+    else void query.loadEarlier().then(() => setShown((n) => n + WINDOW));
+  };
   const end = useStickToEnd(lines.length, follow && !!active);
   const list = useRef<HTMLDivElement>(null);
   // The focus request last served, so new lines do not pull the view back.
@@ -263,6 +254,12 @@ export function RunLogs({
     if (focusError == null || focusError === served.current) return;
     if (level !== "" && level !== "ERROR") {
       setLevel("");
+      return;
+    }
+    // The first error may be before the lines drawn: draw back to it first.
+    const firstError = lines.findIndex((l) => l.level >= 40);
+    if (firstError >= 0 && firstError < hidden) {
+      setShown(lines.length - firstError + 20);
       return;
     }
     const row = list.current?.querySelector<HTMLElement>("[data-first-error]");
@@ -279,8 +276,8 @@ export function RunLogs({
           placeholder="Search logs"
           aria-label="Search logs"
           className="h-7 max-w-xs"
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
+          value={typed}
+          onChange={(e) => setTyped(e.target.value)}
         />
         {taskLabel ? <TaskChip label={taskLabel} onClear={onClearTask} /> : null}
         <span className="ml-auto flex items-center gap-3 text-xs text-muted-foreground">
@@ -304,8 +301,28 @@ export function RunLogs({
         className="min-h-64 flex-1 overflow-auto rounded-lg border bg-card py-1 font-mono text-xs"
         data-testid="log-list"
       >
+        {more ? (
+          <div
+            className="flex items-center gap-3 px-3 py-1 font-sans text-xs text-muted-foreground"
+            data-testid="log-earlier"
+          >
+            <span>
+              Showing the last {drawn.length.toLocaleString()} of{" "}
+              {Math.max(total, lines.length).toLocaleString()} lines
+            </span>
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              disabled={query.loadingEarlier}
+              onClick={showEarlier}
+            >
+              {query.loadingEarlier ? "Loading" : "Show earlier lines"}
+            </Button>
+          </div>
+        ) : null}
         {lines.length ? (
-          <LogTable lines={lines} taskKeys={taskKeys} />
+          <LogTable lines={drawn} taskKeys={taskKeys} />
         ) : (
           <div className="p-4 text-muted-foreground">
             {query.isLoading ? "Loading logs" : all.length ? "No lines at this level" : "No logs"}

@@ -48,6 +48,20 @@ pub const RUN_COLUMNS: &str =
     COALESCE(f.flow_group, f.project) AS flow_group, r.unique_key, \
     r.host, r.processor, r.lease, r.source_hash";
 
+/// `RUN_COLUMNS` without the count of the run's task runs: the same columns in
+/// the same order, with `task_counts` left empty. For reads on a path that runs
+/// once per task or per event, where counting every task run of the run makes
+/// the cost of one write grow with the size of the run.
+pub static RUN_COLUMNS_BARE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let start = RUN_COLUMNS
+        .find("(SELECT json_group_object")
+        .expect("RUN_COLUMNS carries the task-count subquery");
+    let end = RUN_COLUMNS
+        .find(" AS task_counts")
+        .expect("named task_counts");
+    format!("{}NULL{}", &RUN_COLUMNS[..start], &RUN_COLUMNS[end..])
+});
+
 pub fn run_from_row(row: &Row<'_>) -> rusqlite::Result<Run> {
     let external: Vec<u8> = row.get(1)?;
     let state = state_from_columns(
@@ -144,7 +158,16 @@ pub fn task_run_from_row(row: &Row<'_>) -> rusqlite::Result<TaskRun> {
             .and_then(|t| serde_json::from_str::<Vec<Id>>(&t).ok())
             .unwrap_or_default(),
         pass: row.get(22)?,
-        result_ref: row.get(23)?,
+        // A small result lives in the reference itself; a task run that is
+        // shown says only that it is there. Replay reads the column through
+        // `checkpoints`, which keeps it whole.
+        result_ref: row.get::<_, Option<String>>(23)?.map(|r| {
+            if r.starts_with(crate::writer::INLINE_REF) {
+                "inline".to_string()
+            } else {
+                r
+            }
+        }),
         input_hash: row.get(24)?,
         once: row.get(25)?,
         effect_key: None,

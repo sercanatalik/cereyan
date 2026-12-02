@@ -3,79 +3,39 @@ use rusqlite::Connection;
 use crate::error::StoreError;
 use crate::Result;
 
-/// Numbered migrations embedded at build time. Index 0 is version 1.
-const MIGRATIONS: &[&str] = &[
-    include_str!("../migrations/0001_init.sql"),
-    include_str!("../migrations/0002_server.sql"),
-    include_str!("../migrations/0003_scheduling.sql"),
-    include_str!("../migrations/0004_observability.sql"),
-    include_str!("../migrations/0005_counts_index.sql"),
-    include_str!("../migrations/0006_expectations.sql"),
-    include_str!("../migrations/0007_flow_group.sql"),
-    include_str!("../migrations/0008_schedule_skips.sql"),
-    include_str!("../migrations/0009_event_flow_index.sql"),
-    include_str!("../migrations/0010_task_run_pass.sql"),
-    include_str!("../migrations/0011_unique_schedule_fire.sql"),
-    include_str!("../migrations/0012_schedule_policies.sql"),
-    include_str!("../migrations/0013_run_attributes.sql"),
-    include_str!("../migrations/0014_task_checkpoints.sql"),
-    include_str!("../migrations/0015_unique_runs.sql"),
-    include_str!("../migrations/0016_task_state.sql"),
-    include_str!("../migrations/0017_remote_workers.sql"),
-    include_str!("../migrations/0018_task_run_run_state_index.sql"),
-    include_str!("../migrations/0019_event_run_id_index.sql"),
-    include_str!("../migrations/0020_run_parent_index.sql"),
-    include_str!("../migrations/0021_run_schedule_id_index.sql"),
-    include_str!("../migrations/0022_scheduled_window_index.sql"),
-    include_str!("../migrations/0023_run_message.sql"),
-    include_str!("../migrations/0024_effect_journal.sql"),
-    include_str!("../migrations/0025_task_run_once.sql"),
-    include_str!("../migrations/0026_agents.sql"),
-];
+/// The first schema version of the 4.x line. Versions below it (1 to 26) are
+/// databases written by 3.x and earlier, which this version does not open.
+pub const FIRST_VERSION: i64 = 100;
+
+/// Migrations embedded at build time. Index 0 takes a fresh file to
+/// `FIRST_VERSION`; each later entry adds one.
+const MIGRATIONS: &[&str] = &[include_str!("../migrations/0100_schema.sql")];
 
 pub fn latest_version() -> i64 {
-    MIGRATIONS.len() as i64
+    FIRST_VERSION + MIGRATIONS.len() as i64 - 1
 }
 
-/// Before a schema upgrade, copy the database to
-/// `<home>/backups/pre-migration-v<current>-<stamp>.sqlite`. A fresh store
-/// (version 0) and one already at the latest version need nothing. The copy
-/// failing is a reason not to migrate: a migration that rebuilds a table on a
-/// full disk is what the copy exists for. `CEREYAN_NO_MIGRATION_BACKUP=1` skips it.
-pub fn backup_before_upgrade(conn: &Connection, home: &std::path::Path) -> Result<()> {
-    let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    let latest = latest_version();
-    if current == 0 || current >= latest {
+/// Refuse a database written by an earlier major version, before anything is
+/// opened for writing: the file is left exactly as it is.
+pub fn refuse_earlier_major(db_path: &std::path::Path) -> Result<()> {
+    if !db_path.exists() {
         return Ok(());
     }
-    if std::env::var("CEREYAN_NO_MIGRATION_BACKUP").is_ok_and(|v| v == "1") {
+    // A file that cannot be read as a database is the writer's to quarantine.
+    let Ok(conn) = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
         return Ok(());
-    }
-    let dir = home.join(crate::manage::BACKUP_DIR);
-    let path = dir.join(format!(
-        "pre-migration-v{current}-{}.sqlite",
-        crate::manage::utc_stamp(cereyan_core::now_micros())
-    ));
-    let attempt = std::fs::create_dir_all(&dir)
-        .map_err(StoreError::from)
-        .and_then(|_| {
-            conn.execute("VACUUM INTO ?1", [path.to_string_lossy().as_ref()])
-                .map(|_| ())
-                .map_err(StoreError::from)
+    };
+    let Ok(current) = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)) else {
+        return Ok(());
+    };
+    if current > 0 && current < FIRST_VERSION {
+        return Err(StoreError::EarlierMajor {
+            path: db_path.display().to_string(),
+            version: current,
         });
-    match attempt {
-        Ok(()) => {
-            eprintln!(
-                "cereyan: the store is at schema {current} and this version needs {latest}; wrote a copy to {} before migrating (CEREYAN_NO_MIGRATION_BACKUP=1 skips this)",
-                path.display()
-            );
-            Ok(())
-        }
-        Err(e) => Err(StoreError::Migration(format!(
-            "could not write the pre-migration copy {}: {e}; free disk space, or set CEREYAN_NO_MIGRATION_BACKUP=1 to migrate without it",
-            path.display()
-        ))),
     }
+    Ok(())
 }
 
 pub fn apply(conn: &Connection) -> Result<()> {
@@ -89,6 +49,11 @@ pub fn apply(conn: &Connection) -> Result<()> {
     }
     if current == latest {
         return Ok(());
+    }
+    if current > 0 && current < FIRST_VERSION {
+        return Err(StoreError::Migration(format!(
+            "schema version {current} was written by an earlier major version"
+        )));
     }
     // A migration that rebuilds a table drops the old one, and dropping a table
     // while foreign keys are enforced deletes its rows first, cascading into
@@ -106,7 +71,7 @@ pub fn apply(conn: &Connection) -> Result<()> {
 fn migrate(conn: &Connection, current: i64, latest: i64) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
     for (i, sql) in MIGRATIONS.iter().enumerate() {
-        let version = i as i64 + 1;
+        let version = FIRST_VERSION + i as i64;
         if version > current {
             tx.execute_batch(sql)?;
         }
@@ -142,39 +107,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pre_migration_copy_only_for_an_older_schema() {
+    fn a_fresh_file_gets_the_first_version() {
         let home = tempfile::tempdir().unwrap();
         let conn = Connection::open(home.path().join("db.sqlite")).unwrap();
         apply(&conn).unwrap();
-        // Latest: nothing to copy.
-        backup_before_upgrade(&conn, home.path()).unwrap();
-        assert!(!home.path().join("backups").exists());
-        // Older: a copy named after the current version appears.
-        conn.execute_batch(&format!("PRAGMA user_version = {}", latest_version() - 1))
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        backup_before_upgrade(&conn, home.path()).unwrap();
-        let copies: Vec<String> = std::fs::read_dir(home.path().join("backups"))
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(copies.len(), 1);
-        assert!(copies[0].starts_with(&format!("pre-migration-v{}-", latest_version() - 1)));
-        let copy = Connection::open(home.path().join("backups").join(&copies[0])).unwrap();
-        let tables: i64 = copy
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'run'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(tables, 1);
+        assert_eq!(version, latest_version());
+        assert!(version >= FIRST_VERSION);
+        // Applying again changes nothing.
+        apply(&conn).unwrap();
     }
 
     #[test]
-    fn a_fresh_store_makes_no_copy() {
+    fn an_earlier_major_is_refused_and_left_alone() {
         let home = tempfile::tempdir().unwrap();
-        let conn = Connection::open(home.path().join("db.sqlite")).unwrap();
-        backup_before_upgrade(&conn, home.path()).unwrap();
+        let path = home.path().join("db.sqlite");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE run (id INTEGER PRIMARY KEY); PRAGMA user_version = 26;")
+            .unwrap();
+        drop(conn);
+        let before = std::fs::read(&path).unwrap();
+        let err = refuse_earlier_major(&path).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        assert!(message.contains("move it aside"), "{message}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
         assert!(!home.path().join("backups").exists());
+    }
+
+    #[test]
+    fn a_missing_or_current_file_is_not_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("db.sqlite");
+        refuse_earlier_major(&path).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        apply(&conn).unwrap();
+        drop(conn);
+        refuse_earlier_major(&path).unwrap();
     }
 }

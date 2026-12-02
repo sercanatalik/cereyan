@@ -1,10 +1,10 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { Filter, Pause, RotateCcw } from "lucide-react";
 import { useRef, useState } from "react";
 import { api, type Flow, type Run, type StateType, unwrap } from "@/api/client";
 import { DateRangeSelect, type RangePreset, rangeStart } from "@/components/date-range";
-import { Histogram } from "@/components/histogram";
+import { Histogram, type HistogramBin } from "@/components/histogram";
 import { LogPreview } from "@/components/log-preview";
 import { type RecentRun, RunStrip, RunStripLegend } from "@/components/run-strip";
 import { Page } from "@/components/shell";
@@ -28,7 +28,6 @@ import { cn, formatClock, formatDuration, formatIn, relativeTime } from "@/lib/u
 
 export const Route = createFileRoute("/")({ component: Dashboard });
 
-const ATTENTION: StateType[] = ["Paused", "Failed", "Crashed"];
 /** From this viewport width the histogram doubles its buckets. */
 const WIDE = 1680;
 const COMPLETED_LIMIT = 8;
@@ -59,17 +58,22 @@ function Dashboard() {
     queryKey: ["counts", project],
     queryFn: async () => unwrap(await api.GET("/api/counts", { params: { query: { project } } })),
   });
-  const recent = useQuery({
-    queryKey: ["runs", "dashboard", range, tags, project],
+  const buckets = wide ? 48 : 24;
+  // Counted by the server over every run in the range. The page used to fetch
+  // the 500 newest runs every ten seconds and count those, which was a third
+  // of a megabyte a time and wrong for a range that held more.
+  const summary = useQuery({
+    queryKey: ["run-summary", range, tags, project, buckets],
     queryFn: async () =>
       unwrap(
-        await api.GET("/api/runs", {
+        await api.GET("/api/runs/summary", {
           params: {
-            query: { limit: 500, start_after: start, tags: tags.join(",") || undefined, project },
+            query: { start_after: start, bins: buckets, tags: tags.join(",") || undefined, project },
           },
         }),
       ),
-    refetchInterval: 10_000,
+    placeholderData: keepPreviousData,
+    refetchInterval: 30_000,
   });
   const upcoming = useQuery({
     queryKey: ["runs", "upcoming", project, UPCOMING_LIMIT],
@@ -90,10 +94,10 @@ function Dashboard() {
     refetchInterval: 15_000,
   });
   const flows = useQuery({ queryKey: ["flows"], queryFn: async () => unwrap(await api.GET("/api/flows")) });
-  const runs = recent.data?.items ?? [];
+  const inRangeCounts = (summary.data?.counts ?? {}) as Record<string, number>;
   const byType = counts.data?.runs ?? {};
-  const inRange = (t: StateType) => runs.filter((r) => r.state.type === t).length;
-  const late = runs.filter(isLate).length;
+  const inRange = (t: StateType) => inRangeCounts[t] ?? 0;
+  const late = summary.data?.late ?? 0;
   // Completed, Failed, Waiting for input and Scheduled always show; the rest only when they happen.
   const stats: { key: string; label: string; state: StateType | "Late"; value: number; always?: boolean }[] =
     [
@@ -123,21 +127,18 @@ function Dashboard() {
         always: true,
       },
     ];
-  const rank = (r: Run) => (isLate(r) ? ATTENTION.length : ATTENTION.indexOf(r.state.type));
-  const attention = runs
-    .filter((r) => ATTENTION.includes(r.state.type) || isLate(r))
-    .sort((a, b) => rank(a) - rank(b));
-  const running = runs.filter((r) => r.state.type === "Running").slice(0, 6);
-  // Derived from the same runs as the stat row, so it shares its bound of 500 runs in range.
-  const completed = runs
-    .filter((r) => r.state.type === "Completed")
+  // Waiting for input, failed, crashed, then late: the server's order.
+  const attention = summary.data?.attention ?? [];
+  const running = (summary.data?.running ?? []).slice(0, 6);
+  const completed = (summary.data?.completed ?? [])
+    .slice()
     .sort((a, b) => finishedAt(b) - finishedAt(a))
     .slice(0, COMPLETED_LIMIT);
   const queue = useQuery({
     queryKey: ["queue"],
     queryFn: async () => unwrap(await api.GET("/api/queue")),
     // Only the empty Running now card reads it, for its idle processor count.
-    enabled: recent.isSuccess && running.length === 0,
+    enabled: summary.isSuccess && running.length === 0,
     refetchInterval: 10_000,
   });
   const allFlows = flows.data ?? [];
@@ -190,16 +191,16 @@ function Dashboard() {
             ))}
           <div className="ml-auto flex flex-col items-end gap-0.5" data-testid="count-total">
             <span className="text-[26px] font-semibold leading-8 tracking-tight tabular-nums">
-              {runs.length}
+              {summary.data?.total ?? 0}
             </span>
             <span className="text-xs text-muted-foreground">runs in range</span>
           </div>
         </div>
         <Histogram
-          runs={runs}
-          start={start ?? runs.at(-1)?.created_at ?? now - 86_400_000_000}
-          end={now}
-          buckets={wide ? 48 : 24}
+          bins={summary.data?.histogram as HistogramBin[] | undefined}
+          start={summary.data?.start ?? start ?? now - 86_400_000_000}
+          end={summary.data?.end ?? now}
+          buckets={buckets}
         />
       </Card>
 

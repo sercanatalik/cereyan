@@ -137,9 +137,14 @@ beforeEach(() => {
     if (/^\/api\/runs\/\d+$/.test(p))
       return RUNS[id] ? json(RUNS[id]) : json({ error: "run not found" }, 404);
     if (/^\/api\/runs\/\d+\/tasks$/.test(p)) return json(TASKS[id] ?? []);
-    if (/^\/api\/runs\/\d+\/logs$/.test(p)) return json({ items: id === 1 ? LOGS : [], next_cursor: null });
-    if (/^\/api\/task-runs\/\d+\/logs$/.test(p))
-      return json({ items: LOGS.filter((l) => l.task_run_id === id), next_cursor: null });
+    // The log endpoints, newest first when asked, with the total of the log.
+    const logPage = (lines: typeof LOGS) => {
+      const limit = Number(url.searchParams.get("limit") ?? 1000);
+      const ordered = url.searchParams.get("order") === "desc" ? lines.slice().reverse() : lines;
+      return json({ items: ordered.slice(0, limit), next_cursor: null, total: lines.length });
+    };
+    if (/^\/api\/runs\/\d+\/logs$/.test(p)) return logPage(id === 1 ? LOGS : []);
+    if (/^\/api\/task-runs\/\d+\/logs$/.test(p)) return logPage(LOGS.filter((l) => l.task_run_id === id));
     if (/^\/api\/runs\/\d+\/graph$/.test(p)) return json({ nodes: [], edges: [] });
     if (/^\/api\/runs\/\d+\/state$/.test(p)) return json([]);
     if (/^\/api\/runs\/\d+\/cancel$/.test(p)) return json({ ...RUNS[id], state: state("Cancelling") });

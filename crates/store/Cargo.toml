@@ -36,3 +36,7 @@ harness = false
 [[bench]]
 name = "hot_path"
 harness = false
+
+[[bench]]
+name = "retention"
+harness = false

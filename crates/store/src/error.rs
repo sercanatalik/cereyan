@@ -8,6 +8,10 @@ pub enum StoreError {
         "database schema version {db} is newer than this library supports ({lib}); upgrade cereyan"
     )]
     Downgrade { db: i64, lib: i64 },
+    #[error(
+        "the database at {path} was written by an earlier version of cereyan (schema {version}) and this version does not open it; move it aside to start a new one (run history and what was set up in it stay in the old file), or keep using the version that wrote it"
+    )]
+    EarlierMajor { path: String, version: i64 },
     #[error("transition rejected: {0}")]
     Rejected(&'static str),
     #[error("transition rejected: {reason}")]

@@ -25,6 +25,11 @@ pub async fn get_task_run(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<TaskRun>> {
+    let state = state.clone();
+    super::error::blocking(move || get_task_run_blocking(&state, id)).await
+}
+
+fn get_task_run_blocking(state: &Arc<AppState>, id: i64) -> ApiResult<Json<TaskRun>> {
     let mut t = state
         .store
         .get_task_run(id)?

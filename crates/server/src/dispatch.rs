@@ -107,13 +107,18 @@ pub fn enqueue_run(state: &Arc<AppState>, run: &Run, flow: &Flow, not_before: Op
                     }
                     "cancel_old" => supersede(state, flow, run),
                     "buffer_one" => {
-                        let waiting = state.index.active_runs().into_iter().any(|r| {
-                            r.flow_id == flow.id
-                                && r.id != run.id
-                                && r.state.state_type != StateType::Running
-                                && r.engine_pid.is_none()
-                                && !r.state.is_terminal()
-                        });
+                        let waiting =
+                            state
+                                .index
+                                .active_runs_for_flow(flow.id)
+                                .into_iter()
+                                .any(|r| {
+                                    r.flow_id == flow.id
+                                        && r.id != run.id
+                                        && r.state.state_type != StateType::Running
+                                        && r.engine_pid.is_none()
+                                        && !r.state.is_terminal()
+                                });
                         if waiting {
                             let mut s = State::named(StateName::Skipped);
                             s.message = Some("a run is already queued".into());
@@ -213,7 +218,7 @@ pub fn queue_run(
 /// to stop exactly as a user cancel would, grace period and kill included.
 fn supersede(state: &Arc<AppState>, flow: &Flow, new_run: &Run) {
     let message = format!("superseded by run {}", new_run.id);
-    for other in state.index.active_runs() {
+    for other in state.index.active_runs_for_flow(flow.id) {
         if other.flow_id != flow.id || other.id == new_run.id || other.state.is_terminal() {
             continue;
         }

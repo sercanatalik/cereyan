@@ -144,6 +144,6 @@ The SSE stream at `GET /api/stream` carries live notifications for the UI. They 
 | `backfill.created` | `backfill_id`, `flow_id`, `count` | A backfill created its runs |
 | `backfill.updated` | `backfill_id`, `cancelled` | A backfill was cancelled |
 | `expectation.armed`, `expectation.met`, `expectation.lapsed` | `id`, `rule_id`, and the key or the event | A proactive rule armed, disarmed, or lapsed an expectation |
-| `resync` | `latest` | The client asked for a sequence number older than the replay buffer; refetch everything |
+| `resync` | `latest` | The client missed more than the server replays, or fell behind while connected; refetch everything |
 
-Each message carries the sequence number as its SSE id. Reconnect with `?since=<seq>` to replay what was missed, or receive `resync` when the buffer no longer reaches back that far.
+Each message carries the sequence number as its SSE id. Reconnect with `?since=<seq>` to catch up: the server sends the latest message for each entity that changed since, in the order they first changed, so thirty updates to three runs arrive as three messages. It sends one `resync` instead when more than 1,000 would be sent or when the sequence number is older than the 16,384 messages it keeps, and also when a connected client falls too far behind to be sent everything. On `resync`, fetch what you show again. The stream is never compressed; every other response is, with brotli or gzip, when the request's `Accept-Encoding` allows it.

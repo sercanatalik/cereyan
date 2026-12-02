@@ -11,6 +11,7 @@ import { Table, Td, Th, Tr } from "@/components/ui/table";
 import { UnderlineTabs } from "@/components/ui/underline-tabs";
 import { WorkersTab } from "@/components/workers-tab";
 import { useLiveEvent } from "@/lib/live";
+import { invalidateSoon } from "@/lib/refresh";
 import { queueSummary } from "@/lib/summary/queue";
 import { cn, formatDuration, formatIn } from "@/lib/utils";
 
@@ -79,18 +80,14 @@ function Pill({ className, children }: { className: string; children: React.Reac
 }
 
 /** The run a busy processor is executing: its name, flow, and the task running now. */
-function SlotRun({ runId, since }: { runId: number; since: number }) {
-  // The run detail page's keys, so opening the run from here is instant.
+function SlotRun({ runId, since, running }: { runId: number; since: number; running: string[] }) {
+  // The run detail page's key, so opening the run from here is instant.
   const run = useQuery({
     queryKey: ["run", runId],
     queryFn: async () => unwrap(await api.GET("/api/runs/{id}", { params: { path: { id: runId } } })),
   });
-  const tasks = useQuery({
-    queryKey: ["run-tasks", runId],
-    queryFn: async () => unwrap(await api.GET("/api/runs/{id}/tasks", { params: { path: { id: runId } } })),
-    refetchInterval: 5000,
-  });
-  const running = (tasks.data ?? []).filter((t) => t.state.type === "Running").map((t) => t.dynamic_key);
+  // The tasks running now come with the queue itself. This used to fetch
+  // every task run of every executing run, every five seconds, to name them.
   const r = run.data;
   return (
     <div className="flex min-w-0 flex-col">
@@ -144,7 +141,7 @@ function ProcessorTile({ n, engine }: { n: number; engine?: EngineView }) {
         </Pill>
       </div>
       {engine.run_id ? (
-        <SlotRun runId={engine.run_id} since={engine.since_secs} />
+        <SlotRun runId={engine.run_id} since={engine.since_secs} running={engine.running_tasks ?? []} />
       ) : (
         <span className="flex min-w-0 flex-col">
           <span className="text-muted-foreground">
@@ -559,7 +556,7 @@ function QueuePage() {
     queryFn: async () => unwrap(await api.GET("/api/queue")),
     refetchInterval: 5000,
   });
-  useLiveEvent("run.updated", () => client.invalidateQueries({ queryKey: ["queue"] }));
+  useLiveEvent("run.updated", () => invalidateSoon(client, ["queue"]));
   const view = queue.data;
   const { tab } = Route.useSearch();
   const navigate = Route.useNavigate();

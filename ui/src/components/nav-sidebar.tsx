@@ -3,6 +3,7 @@ import { Link, useRouterState } from "@tanstack/react-router";
 import { api, unwrap } from "@/api/client";
 import { ScopePicker } from "@/components/scope-sidebar";
 import { useAgents, useAgentsSupported } from "@/lib/agents";
+import { useFlowNames } from "@/lib/flow-names";
 import { isActive, NAV_GROUPS, type NavItem } from "@/lib/nav";
 import { useProject } from "@/lib/project";
 import { cn } from "@/lib/utils";
@@ -30,11 +31,11 @@ function QueueBadge() {
 /** How many flows the scope holds, beside the Flows entry. */
 function FlowCount() {
   const { scope, group } = useProject();
-  const flows = useQuery({ queryKey: ["flows"], queryFn: async () => unwrap(await api.GET("/api/flows")) });
+  // Names only: the full list carries every flow's schedules, health and
+  // recent runs, and this is on every page.
+  const flows = useFlowNames();
   if (!flows.data) return null;
-  const n = flows.data.filter(
-    (f) => (!scope || f.project === scope) && (!group || (f.group ?? f.project) === group),
-  ).length;
+  const n = flows.data.filter((f) => (!scope || f.project === scope) && (!group || f.group === group)).length;
   return <span className="font-mono text-xs text-muted-foreground">{n}</span>;
 }
 

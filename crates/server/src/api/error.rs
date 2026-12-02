@@ -60,3 +60,17 @@ impl IntoResponse for ApiError {
 }
 
 pub type ApiResult<T> = Result<T, ApiError>;
+
+/// Run a handler's store work on the blocking pool. A read behind SQLite is
+/// usually tens of microseconds, but one that is not (a cold page, a wide
+/// run, a busy pool) would otherwise hold a request thread that engines, the
+/// event streams and every other page share.
+pub async fn blocking<T, F>(work: F) -> ApiResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> ApiResult<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?
+}

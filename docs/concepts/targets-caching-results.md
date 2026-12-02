@@ -56,6 +56,6 @@ A run resumed after `wait_for_input`, and a crash rerun, start a new attempt fro
 
 ## Where results live
 
-`storage/` is inside the runtime home and is safe to delete: a missing entry is a cache miss or a checkpoint that will not replay. Cache entries are never cleaned by retention; checkpoint files (`ckpt-*`) are removed `retain_checkpoints_days` after their run ends. Results are not the way to pass data between flows; write a target and read it downstream.
+`storage/` is inside the runtime home and is safe to delete: a missing entry is a cache miss or a checkpoint that will not replay. It holds persisted results and the checkpoints too large to keep in the database (over 2 KiB encoded); a task with `persist_result=True` writes its result once, and its checkpoint points at that file. Cache entries are never cleaned by retention; checkpoint files (`ckpt-*`) are removed `retain_checkpoints_days` after their run ends. Results are not the way to pass data between flows; write a target and read it downstream.
 
 Related: [Make reruns idempotent with targets](../guides/idempotent-reruns.md), [Cache task results](../guides/cache-results.md), [Backfills](backfills.md).

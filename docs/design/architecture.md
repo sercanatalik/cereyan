@@ -39,7 +39,7 @@
 | Crate | Role |
 |---|---|
 | `cereyan-core` | The model (flows, runs, task runs, states, schedules, events, rules), the transition rules, id and time types. No I/O, no async, no dependency on SQLite or Python, so both execution paths share it. |
-| `cereyan-store` | SQLite: opening and quarantine, embedded migrations, a single writer thread with group commit, a read pool, secrets encryption, the home directory and its lock. |
+| `cereyan-store` | SQLite: opening and quarantine, the embedded schema, a single writer thread with group commit, a read pool, secrets encryption, the home directory and its lock. |
 | `cereyan-rules` | Matching a rule's `when` and `unless` clauses against events and rendering action templates with minijinja. |
 | `cereyan-server` | axum on tokio: the API with an OpenAPI document from utoipa, the SSE stream, the embedded UI, custom-route dispatch into Python, the scheduler, the rules engine and expectations, the engine supervisor, MCP, auth, retention. |
 | `cereyan-py` | The pyo3 module `cereyan._core`: the store for the offline path, the server entry point, and the engine's reporting client. |

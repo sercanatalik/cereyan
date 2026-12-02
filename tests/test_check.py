@@ -267,7 +267,8 @@ def {name}():
 def test_more_modules_than_engines_is_a_warning(run_cli, write_module):
     for i in range(3):
         directory = write_module("lane", _module(f"p{i}", f"f{i}"), filename=f"m{i}.py").parent
-    (directory / "cereyan.toml").write_text("[server]\nwarm_engines = 2\n")
+    # In module scope each module needs an engine of its own.
+    (directory / "cereyan.toml").write_text('[server]\nwarm_engines = 2\nengine_scope = "module"\n')
     report = report_of(run_cli("check", str(directory), "--json"))
     engines = [f for f in report["findings"] if f["kind"] == "engines"]
     assert len(engines) == 1 and engines[0]["level"] == "warning"
@@ -297,6 +298,7 @@ def test_the_default_warm_engines_cover_modules_up_to_twice_the_cpus(write_modul
 
     for i in range(9):
         directory = write_module("lane9", _module(f"q{i}", f"g{i}"), filename=f"m{i}.py").parent
+    (directory / "cereyan.toml").write_text('[server]\nengine_scope = "module"\n')
 
     def engines_findings(cpus):
         monkeypatch.setattr(check, "_cpu_count", lambda: cpus)

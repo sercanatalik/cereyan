@@ -185,6 +185,22 @@ impl Server {
         self.url.clone()
     }
 
+    /// Hand the server the agent catalogue (JSON) it was started without.
+    fn set_agent_catalogue(&self, catalogue: &str) -> PyResult<()> {
+        let value: serde_json::Value = serde_json::from_str(catalogue)
+            .map_err(|e| PyValueError::new_err(format!("invalid catalogue: {e}")))?;
+        let server = self
+            .inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .cloned();
+        if let Some(server) = server {
+            server.set_agent_catalogue(value);
+        }
+        Ok(())
+    }
+
     /// Wait up to `timeout` seconds; returns True once the server has stopped.
     fn wait(&self, py: Python<'_>, timeout: f64) -> bool {
         let server = self

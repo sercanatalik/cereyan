@@ -467,12 +467,27 @@ def _file_sources(directory: str, settings: dict, toml_defaults: dict) -> dict[s
 
 def host_features() -> dict:
     """What this host can run beyond flows: the Pydantic AI version, or null."""
+    # Asked of the installed distribution, not by importing it: the import
+    # alone takes about 200 ms, and this runs at every server start.
+    import importlib.util  # noqa: PLC0415
+
     try:
-        import pydantic_ai  # noqa: PLC0415
+        # `find_spec` of a submodule would import the package; look for the
+        # submodule the integration needs beside the package's own files.
+        spec = importlib.util.find_spec("pydantic_ai")
+        if spec is None or not any(
+            os.path.exists(os.path.join(root, "durable_exec"))
+            for root in (spec.submodule_search_locations or ())
+        ):
+            return {"pydantic_ai": None}
+        import importlib.metadata  # noqa: PLC0415
 
-        import pydantic_ai.durable_exec  # noqa: F401, PLC0415
-
-        return {"pydantic_ai": pydantic_ai.__version__}
+        for name in ("pydantic-ai-slim", "pydantic-ai"):
+            try:
+                return {"pydantic_ai": importlib.metadata.version(name)}
+            except importlib.metadata.PackageNotFoundError:
+                continue
+        return {"pydantic_ai": None}
     except Exception:  # noqa: BLE001 - the extra is optional
         return {"pydantic_ai": None}
 
@@ -511,13 +526,20 @@ def choose_authenticator(authenticators: list, enabled: bool, failed_modules: li
 ENGINE_SCOPES = ("module", "project")
 
 
-def engine_module_count(flows, scope: str = "module") -> int:
+def engine_module_count(flows, scope: str = "project") -> int:
     """Distinct engine keys among ``flows`` that keep a warm engine: one per
     module, or one per source directory in project scope. An isolated flow
     starts a fresh engine for every run, so it is left out."""
     if scope == "project":
         return len({f.source_dir for f in flows if not f.isolated})
     return len({(f.source_dir, f.module) for f in flows if not f.isolated})
+
+
+def unheld_flow_count(flows) -> int:
+    """Flows that keep an engine without holding a processor (``holds_processor=False``):
+    each adds one to the default number of warm engines, so a run of it does not
+    take the engine the other flows need."""
+    return sum(1 for f in flows if not f.isolated and not getattr(f, "holds_processor", True))
 
 
 def serve(directory: str | None = None, *, host: str | None = None, port: int | None = None,
@@ -641,7 +663,7 @@ def serve(directory: str | None = None, *, host: str | None = None, port: int | 
     scope, sources["server.engine_scope"] = _first((
         (engine_scope or None, "flag", "--engine-scope or app.serve(engine_scope=)"),
         (settings.get("engine_scope") or None, "toml", "[server] engine_scope"),
-    ), "module")
+    ), "project")
     if scope not in ENGINE_SCOPES:
         raise CereyanError(f"engine_scope must be 'module' or 'project', not {scope!r}")
     engine_runs, sources["server.engine_max_runs"] = _first((
@@ -657,6 +679,7 @@ def serve(directory: str | None = None, *, host: str | None = None, port: int | 
 
     dispatcher = Dispatcher(routes)
     email = email_settings(directory)
+    features = host_features()
     config = {
         "home": engine.resolved_home(),
         "host": resolved_host,
@@ -668,6 +691,8 @@ def serve(directory: str | None = None, *, host: str | None = None, port: int | 
         "engine_max_runs": int(engine_runs),
         # Each module needs its own engine; the server warns when the pool is smaller.
         "module_count": engine_module_count(flows, scope),
+        # A flow that holds no processor still keeps an engine while it runs.
+        "unheld_flows": unheld_flow_count(flows),
         "engine_scope": scope,
         "cancel_grace_secs": int(settings.get("cancel_grace_secs", 10)),
         "custom_routes": dispatcher.specs(),
@@ -700,8 +725,8 @@ def serve(directory: str | None = None, *, host: str | None = None, port: int | 
         "public_url": resolved_public_url,
         "open_browser": bool(should_open),
         "agents": agents_settings(directory),
-        "agent_catalogue": _agent_catalogue(),
-        "features": host_features(),
+        "agent_catalogue": {"pending": True} if features.get("pydantic_ai") else _agent_catalogue(),
+        "features": features,
         "sources": sources,
         "python_version": platform.python_version(),
         "platform": f"{platform.system().lower()} {platform.machine()}",
@@ -712,6 +737,16 @@ def serve(directory: str | None = None, *, host: str | None = None, port: int | 
     except RuntimeError as exc:
         engine.close_store()
         raise CereyanError(str(exc)) from None
+
+    if features.get("pydantic_ai"):
+        # Describing what agents may be given imports the agent library, which
+        # takes a few hundred milliseconds: the server is up first, and the
+        # catalogue follows.
+        threading.Thread(
+            target=lambda: server.set_agent_catalogue(json.dumps(_agent_catalogue())),
+            name="cereyan-agent-catalogue",
+            daemon=True,
+        ).start()
 
     if not quiet:
         print(f"cereyan serving {len(flows)} flow(s) from {directory} at {server.url}", file=sys.stderr)

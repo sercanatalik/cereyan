@@ -454,6 +454,151 @@ pub async fn list_runs(
     Ok(Json(page))
 }
 
+#[derive(Deserialize, utoipa::IntoParams)]
+pub struct RunSummaryQuery {
+    /// Runs that began at or after this time (microseconds UTC). Without it the
+    /// summary covers every run, and its range starts at the earliest.
+    pub start_after: Option<i64>,
+    /// The end of the range the histogram covers; now when absent.
+    pub end: Option<i64>,
+    /// Equal parts of the range the histogram counts in; 24 when absent, at most 240.
+    pub bins: Option<usize>,
+    pub project: Option<String>,
+    /// The resolved group: the one the flow declared, else its project.
+    pub group: Option<String>,
+    /// Tags a run must carry, separated by commas.
+    pub tags: Option<String>,
+}
+
+/// One bar of the summary's histogram.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct RunSummaryBin {
+    /// Where the bin begins (microseconds UTC).
+    pub from: i64,
+    /// Runs that began in the bin, by state type.
+    #[schema(value_type = Object)]
+    pub counts: std::collections::BTreeMap<String, i64>,
+}
+
+/// What a dashboard shows of the runs in a range, counted over every run in
+/// it and sent as a few small lists.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct RunSummary {
+    pub start: i64,
+    pub end: i64,
+    /// Runs in the range.
+    pub total: i64,
+    /// Runs in the range by state type.
+    #[schema(value_type = Object)]
+    pub counts: std::collections::BTreeMap<String, i64>,
+    /// Runs in the range that are marked Late.
+    pub late: i64,
+    pub histogram: Vec<RunSummaryBin>,
+    /// Runs that are waiting for input, failed, crashed or late, in that order, newest first within each.
+    pub attention: Vec<Run>,
+    /// Runs executing now.
+    pub running: Vec<Run>,
+    /// The newest completed runs.
+    pub completed: Vec<Run>,
+}
+
+/// Lists longer than a dashboard shows are for the runs page.
+const SUMMARY_ATTENTION: usize = 20;
+const SUMMARY_RUNNING: usize = 10;
+const SUMMARY_COMPLETED: usize = 10;
+
+#[utoipa::path(get, path = "/api/runs/summary", params(RunSummaryQuery), responses((status = 200, body = RunSummary)))]
+pub async fn run_summary(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<RunSummaryQuery>,
+) -> ApiResult<Json<RunSummary>> {
+    let st = state.clone();
+    let summary = tokio::task::spawn_blocking(move || summarise(&st, q))
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))??;
+    Ok(Json(summary))
+}
+
+fn summarise(
+    state: &AppState,
+    q: RunSummaryQuery,
+) -> Result<RunSummary, cereyan_store::StoreError> {
+    let bins = q.bins.unwrap_or(24).clamp(1, 240);
+    let mut scope = ListRunsFilter {
+        project: q.project.clone(),
+        group: q.group.clone(),
+        tags: q
+            .tags
+            .as_deref()
+            .unwrap_or("")
+            .split(',')
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(String::from)
+            .collect(),
+        start_after: q.start_after,
+        ..Default::default()
+    };
+    let now = cereyan_core::now_micros();
+    // All time begins at the earliest run there is, or a day ago with none.
+    let start = match q.start_after {
+        Some(start) => start,
+        None => state
+            .store
+            .earliest_run_start(&scope)?
+            .unwrap_or(now - 86_400_000_000),
+    };
+    scope.start_after = Some(start);
+    let end = q.end.unwrap_or(now).max(start + 1);
+    let span = end - start;
+    let mut histogram: Vec<RunSummaryBin> = (0..bins)
+        .map(|i| RunSummaryBin {
+            from: start + span * i as i64 / bins as i64,
+            counts: Default::default(),
+        })
+        .collect();
+    let mut counts: std::collections::BTreeMap<String, i64> = Default::default();
+    let (mut total, mut late) = (0, 0);
+    for row in state.store.run_summary(&scope, start, end, bins)? {
+        total += row.count;
+        if row.late {
+            late += row.count;
+        }
+        *counts.entry(row.state_type.clone()).or_insert(0) += row.count;
+        if let Some(bin) = histogram.get_mut(row.bin.clamp(0, bins as i64 - 1) as usize) {
+            *bin.counts.entry(row.state_type).or_insert(0) += row.count;
+        }
+    }
+    let list = |state_type: Option<&str>, state_name: Option<&str>, limit: usize| {
+        state
+            .store
+            .list_runs(&ListRunsFilter {
+                state_type: state_type.map(String::from),
+                state_name: state_name.map(String::from),
+                limit: Some(limit),
+                ..scope.clone()
+            })
+            .map(|page| page.items)
+    };
+    let mut attention = Vec::new();
+    for state_type in ["Paused", "Failed", "Crashed"] {
+        attention.extend(list(Some(state_type), None, SUMMARY_ATTENTION)?);
+    }
+    attention.extend(list(None, Some("Late"), SUMMARY_ATTENTION)?);
+    attention.truncate(SUMMARY_ATTENTION);
+    Ok(RunSummary {
+        start,
+        end,
+        total,
+        counts,
+        late,
+        histogram,
+        attention,
+        running: list(Some("Running"), None, SUMMARY_RUNNING)?,
+        completed: list(Some("Completed"), None, SUMMARY_COMPLETED)?,
+    })
+}
+
 #[utoipa::path(post, path = "/api/runs", request_body = CreateRunBody, responses((status = 201, body = Run), (status = 200, body = RunConflict, description = "A run already holds the unique or idempotency key"), (status = 404, description = "Unknown flow and no module given"), (status = 422)))]
 pub async fn create_run(
     State(state): State<Arc<AppState>>,
@@ -571,6 +716,11 @@ pub async fn get_run(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Run>> {
+    let state = state.clone();
+    super::error::blocking(move || get_run_blocking(&state, id)).await
+}
+
+fn get_run_blocking(state: &Arc<AppState>, id: i64) -> ApiResult<Json<Run>> {
     let run = state
         .store
         .get_run(id)?
@@ -1129,6 +1279,15 @@ pub async fn run_tasks(
     Path(id): Path<i64>,
     Query(q): Query<PassQuery>,
 ) -> ApiResult<Json<Vec<TaskRun>>> {
+    let state = state.clone();
+    super::error::blocking(move || run_tasks_blocking(&state, id, q)).await
+}
+
+fn run_tasks_blocking(
+    state: &Arc<AppState>,
+    id: i64,
+    q: PassQuery,
+) -> ApiResult<Json<Vec<TaskRun>>> {
     Ok(Json(state.store.task_runs_by_run(id, q.pass)?))
 }
 
@@ -1602,6 +1761,11 @@ pub async fn run_graph(
     Path(id): Path<i64>,
     Query(q): Query<PassQuery>,
 ) -> ApiResult<Json<RunGraph>> {
+    let state = state.clone();
+    super::error::blocking(move || run_graph_blocking(&state, id, q)).await
+}
+
+fn run_graph_blocking(state: &Arc<AppState>, id: i64, q: PassQuery) -> ApiResult<Json<RunGraph>> {
     // One pass at a time: an edge between passes would join task runs that
     // never ran together. The latest is the one the run page opens on.
     let pass = match q.pass {

@@ -46,7 +46,7 @@ The header band shows the run's name, state, flow, and tags, and one sentence sa
 
 The **tasks rail** on the left lists every task run with its state in words, duration, and, for a task waiting to retry, the attempt and a countdown. Click a task to focus it: the **Logs** tab then shows only that task run's lines, with a chip you can clear. A task run also has a page of its own, opened from the **Task runs** tab of the runs page or from a bar on the Timeline, carrying its logs, artifacts, and details. The tabs on the right:
 
-- **Logs**: log lines with the time of day under a date heading, level chips that count the lines at each level, a search box, **Download**, and **Follow** to keep the newest line in view while the run executes.
+- **Logs**: log lines with the time of day under a date heading, level chips that count the lines at each level, a search box, **Download**, and **Follow** to keep the newest line in view while the run executes. A long log opens on its newest lines and says how many it has in all; **Show earlier lines** brings in the ones before. The chips count the lines loaded, and Download saves those.
 - **Timeline**: the task runs on a time axis, and a **dependency** view of the same graph.
 - **Artifacts**: markdown, tables, progress bars, links, and images the run published.
 - **Parameters**: the values the run was called with.

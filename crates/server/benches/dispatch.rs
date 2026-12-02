@@ -16,7 +16,7 @@ fn key(module: &str) -> EngineKey {
 
 fn bench_take_work(c: &mut Criterion) {
     let config: ServeConfig = serde_json::from_value(serde_json::json!({
-        "home": std::env::temp_dir(),
+        "home": std::env::temp_dir(), "engine_scope": "module",
         "max_engines": 4,
     }))
     .unwrap();
@@ -77,7 +77,7 @@ fn bench_take_work(c: &mut Criterion) {
 /// passes over what it may not take.
 fn bench_remote_take_work(c: &mut Criterion) {
     let config: ServeConfig = serde_json::from_value(serde_json::json!({
-        "home": std::env::temp_dir(),
+        "home": std::env::temp_dir(), "engine_scope": "module",
         "max_engines": 4,
     }))
     .unwrap();
@@ -132,7 +132,7 @@ fn bench_remote_take_work(c: &mut Criterion) {
 /// or run) depends on those rules, so it cannot compare two versions.
 fn bench_take_work_own_module(c: &mut Criterion) {
     let config: ServeConfig = serde_json::from_value(serde_json::json!({
-        "home": std::env::temp_dir(),
+        "home": std::env::temp_dir(), "engine_scope": "module",
         "max_engines": 4,
     }))
     .unwrap();
@@ -192,7 +192,7 @@ fn take_work_while_scraped(c: &mut Criterion, pause: Option<std::time::Duration>
     use std::sync::Arc;
 
     let config: ServeConfig = serde_json::from_value(serde_json::json!({
-        "home": std::env::temp_dir(),
+        "home": std::env::temp_dir(), "engine_scope": "module",
         "max_engines": 4,
     }))
     .unwrap();

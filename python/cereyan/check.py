@@ -155,7 +155,8 @@ def check_directory(directory: str, now: datetime | str | None = None) -> dict[s
     """
     from . import engine
     from .config import load_project_config
-    from .serve import ENGINE_SCOPES, discover_modules, engine_module_count, host_features, import_modules
+    from .serve import (ENGINE_SCOPES, discover_modules, engine_module_count, host_features, import_modules,
+                        unheld_flow_count)
 
     directory = os.path.abspath(directory)
     if not os.path.isdir(directory):
@@ -194,14 +195,14 @@ def check_directory(directory: str, now: datetime | str | None = None) -> dict[s
     # Every module needs a warm engine of its own; fewer warm engines than
     # modules means engines are stopped and started to make room for each other.
     server_table = load_project_config(directory).get("server") or {}
-    scope = server_table.get("engine_scope", "module")
+    scope = server_table.get("engine_scope", "project")
     if scope not in ENGINE_SCOPES:
         findings.append(_finding(
             "error", "engines",
             f"[server] engine_scope is {scope!r}; it must be 'module' (one engine per flow module) or 'project' "
             "(an engine serves every module of its directory)",
         ))
-        scope = "module"
+        scope = "project"
     engine_modules = engine_module_count(flows, scope)
     processors = _positive_int(server_table.get("max_engines"), 1)
     configured = _positive_int(server_table.get("warm_engines"), None)
@@ -213,7 +214,10 @@ def check_directory(directory: str, now: datetime | str | None = None) -> dict[s
             "That suits runs that mostly wait; for a flow that always waits, @flow(holds_processor=False) frees its "
             "processor instead",
         ))
-    warm = max(configured if configured is not None else min(engine_modules, 2 * cpus), processors, 1)
+    # The server's default: one per engine scope, and never fewer than the
+    # processors plus the flows that keep an engine without holding one.
+    default_warm = max(min(engine_modules, 2 * cpus), processors + unheld_flow_count(flows))
+    warm = max(configured if configured is not None else default_warm, processors, 1)
     if engine_modules > warm:
         where = ("[server] warm_engines in cereyan.toml" if configured is not None
                  else f"the default warm engines (one per module, at most twice this machine's {cpus} CPUs)")

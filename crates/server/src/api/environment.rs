@@ -180,6 +180,7 @@ fn configuration(state: &AppState) -> Vec<ConfigEntry> {
         false,
     );
     push("server", "engine_max_runs", json!(c.engine_max_runs), false);
+    push("server", "engine_scope", json!(c.engine_scope), false);
     push(
         "server",
         "cancel_grace_secs",

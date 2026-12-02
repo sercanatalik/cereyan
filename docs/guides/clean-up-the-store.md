@@ -63,9 +63,7 @@ backup_keep = 7     # older db-*.sqlite copies are deleted
 cereyan backup            # through the running server, or directly when none is up
 ```
 
-`POST /api/database/backup` does the same over HTTP, the Data tab has a *Back up now* button, and Settings reports the last copy's time and path. Copies are written with `VACUUM INTO`, so they are compact and consistent while the server keeps running.
-
-Before a schema upgrade, the store writes `<home>/backups/pre-migration-v<old>-<time>.sqlite` on its own and refuses to migrate if the copy cannot be written; `CEREYAN_NO_MIGRATION_BACKUP=1` skips it. Those copies are never pruned.
+`POST /api/database/backup` does the same over HTTP, the Data tab has a *Back up now* button, and Settings reports the last copy's time and path. Copies are written with `VACUUM INTO` on a connection of their own, so they are compact and consistent, and runs keep reporting while one is made.
 
 To go back to a copy, stop the server, replace `db.sqlite` in the home with it, delete `db.sqlite-wal` and `db.sqlite-shm`, and start the server.
 

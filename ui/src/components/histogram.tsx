@@ -33,13 +33,25 @@ function tickLabel(micros: number, spanMicros: number): string {
   return d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
 }
 
+/** One bar: where it begins, and the runs that began in it by state type. */
+export interface HistogramBin {
+  from: number;
+  counts: Partial<Record<StateType, number>>;
+}
+
+/**
+ * Runs over time, stacked by state. Given `bins`, it draws those: the server
+ * counts every run in the range. Given `runs`, it bins them itself.
+ */
 export function Histogram({
-  runs,
+  runs = [],
+  bins: counted,
   start,
   end,
   buckets = 24,
 }: {
-  runs: Run[];
+  runs?: Run[];
+  bins?: HistogramBin[];
   start: number;
   end: number;
   buckets?: number;
@@ -53,11 +65,13 @@ export function Histogram({
   const gap = 6;
   const plot = height - top - bottom;
   const span = Math.max(end - start, 1);
-  const bins = Array.from({ length: buckets }, (_, i) => ({
-    from: start + (i * span) / buckets,
-    counts: {} as Record<StateType, number>,
-  }));
-  for (const run of runs) {
+  const bins: HistogramBin[] =
+    counted ??
+    Array.from({ length: buckets }, (_, i) => ({
+      from: start + (i * span) / buckets,
+      counts: {} as Record<StateType, number>,
+    }));
+  for (const run of counted ? [] : runs) {
     const t = run.start_time ?? run.created_at;
     const index = Math.min(buckets - 1, Math.max(0, Math.floor(((t - start) / span) * buckets)));
     bins[index].counts[run.state.type] = (bins[index].counts[run.state.type] ?? 0) + 1;

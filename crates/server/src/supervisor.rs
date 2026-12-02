@@ -265,17 +265,28 @@ pub fn processors_warning(processors: usize, cpu: usize) -> Option<String> {
     })
 }
 
+/// Warm engines when none are configured: one per engine scope (at most twice
+/// the CPUs), and never fewer than the processors plus the flows that hold an
+/// engine without a processor (`unheld`). Such a flow, a stream watcher say,
+/// keeps an engine for as long as it runs; counted only among the processors,
+/// it would take the one engine of a small project and leave every other flow
+/// waiting for a warm engine that never frees.
 pub fn resolve_warm_engines(
     configured: Option<usize>,
     module_count: usize,
     processors: usize,
+    unheld: usize,
     cpu: usize,
 ) -> usize {
     configured
-        .unwrap_or_else(|| module_count.min(2 * cpu))
+        .unwrap_or_else(|| module_count.min(2 * cpu).max(processors + unheld))
         .max(processors)
         .max(1)
 }
+
+/// A queued run that may not start yet counts towards the engines the pool
+/// keeps when it becomes startable within this long.
+const DEMAND_HORIZON_SECS: i64 = 5;
 
 /// A run that could start waits for a processor: all are busy.
 pub const NO_FREE_PROCESSOR: &str = "no free processor";
@@ -554,6 +565,11 @@ pub struct EngineView {
     pub run_id: Option<i64>,
     /// Seconds in the current run, or since the engine started when it has none.
     pub since_secs: u64,
+    /// The task runs of its run that are running now, by key, a few at most.
+    /// Filled by `GET /api/queue`, so a page need not read every task run of
+    /// every executing run to name the ones in progress.
+    #[serde(default)]
+    pub running_tasks: Vec<String>,
 }
 
 /// One engine with everything the server knows about it: `GET /api/engines`,
@@ -812,11 +828,14 @@ impl Resources {
     pub fn free(&self, name: &str) -> f64 {
         self.total(name) - *self.used.get(name).unwrap_or(&0.0)
     }
-    pub fn can_acquire(&self, needs: &[(String, f64)]) -> Option<String> {
+    /// The first need that cannot be met now, by name; `None` when all can.
+    /// Borrowed from `needs`: this runs for every queued run on every pass
+    /// over the queue, and a copy of the name for each was most of its cost.
+    pub fn can_acquire<'a>(&self, needs: &'a [(String, f64)]) -> Option<&'a str> {
         needs
             .iter()
             .find(|(n, a)| self.free(n) + 1e-9 < *a)
-            .map(|(n, _)| n.clone())
+            .map(|(n, _)| n.as_str())
     }
     pub fn acquire(&mut self, run_id: i64, needs: &[(String, f64)]) -> u64 {
         self.next_lease += 1;
@@ -1291,6 +1310,7 @@ impl Supervisor {
             config.warm_engines,
             config.module_count,
             processors,
+            config.unheld_flows,
             cpu_cap,
         );
         if let Some(warning) = warm_memory_warning(config.warm_engines, cpu_cap) {
@@ -1615,6 +1635,7 @@ impl Supervisor {
         eligible: std::collections::HashSet<i64>,
     ) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let known = inner.workers.contains_key(&worker_id);
         let slot = inner
             .workers
             .entry(worker_id)
@@ -1628,13 +1649,22 @@ impl Supervisor {
                 broken: Default::default(),
                 next_engine: 0,
             });
+        // What a waiting engine or run could act on: a new worker, or one whose
+        // processors, state or matching flows differ. A sync that only says
+        // "still here, same as before" wakes nobody.
+        let changed = !known
+            || slot.processors != processors.max(1)
+            || slot.state != state
+            || slot.eligible != eligible;
         slot.name = name.to_string();
         slot.processors = processors.max(1);
         slot.state = state.to_string();
         slot.eligible = eligible;
         slot.last_seen = Instant::now();
         drop(inner);
-        self.notify.notify_waiters();
+        if changed {
+            self.notify.notify_waiters();
+        }
     }
 
     /// A worker's heartbeat: it is alive, and these are the engines it runs.
@@ -1650,8 +1680,10 @@ impl Supervisor {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let slot = inner.workers.get_mut(&worker_id)?;
         slot.last_seen = Instant::now();
+        let mut changed = false;
         if slot.state == "offline" {
             slot.state = "online".into();
+            changed = true;
         }
         let commands = std::mem::take(&mut slot.commands);
         let location = Location::Worker(worker_id);
@@ -1667,11 +1699,18 @@ impl Supervisor {
             })
             .map(|e| e.id.clone())
             .collect();
+        changed |= !gone.is_empty();
         for id in gone {
             let _ = inner.retire(&id);
         }
         drop(inner);
-        self.notify.notify_waiters();
+        // A beat that found the worker online with the engines the server
+        // expects changed nothing an engine waits for: every worker beats
+        // every five seconds, and each beat used to wake every waiting engine
+        // into a pass over the queue.
+        if changed {
+            self.notify.notify_waiters();
+        }
         Some(commands)
     }
 
@@ -1841,6 +1880,7 @@ impl Supervisor {
                 module: e.key.module.clone(),
                 run_id: e.current_run,
                 since_secs: e.run_since.unwrap_or(e.spawned_at).elapsed().as_secs(),
+                running_tasks: Vec::new(),
             })
             .collect();
         engines.sort_by(|a, b| a.slot.cmp(&b.slot).then_with(|| a.id.cmp(&b.id)));
@@ -1925,7 +1965,7 @@ impl Supervisor {
     ) -> std::result::Result<u64, String> {
         let mut r = self.resources.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(blocking) = r.can_acquire(needs) {
-            return Err(blocking);
+            return Err(blocking.to_string());
         }
         Ok(r.acquire(run_id, needs))
     }
@@ -2057,17 +2097,17 @@ impl Supervisor {
             if q.not_before.map(|t| t > now).unwrap_or(false) {
                 continue;
             }
-            let reason = match resources.can_acquire(&q.needs) {
+            let reason: Option<&str> = match resources.can_acquire(&q.needs) {
                 Some(name) => Some(name),
-                None if q.holds_processor && processors_full => Some(NO_FREE_PROCESSOR.to_string()),
-                None if warm_full && !idle_keys.contains(&q.key) => {
-                    Some(NO_WARM_ENGINE.to_string())
-                }
+                None if q.holds_processor && processors_full => Some(NO_FREE_PROCESSOR),
+                None if warm_full && !idle_keys.contains(&q.key) => Some(NO_WARM_ENGINE),
                 None => None,
             };
             if let Some(reason) = reason {
-                if inner.waiting_marked.get(&q.run_id) != Some(&reason) {
-                    marks.push((q.run_id, reason));
+                // Only a run whose reason changed is copied out; one already
+                // marked with the same reason costs a comparison.
+                if inner.waiting_marked.get(&q.run_id).map(String::as_str) != Some(reason) {
+                    marks.push((q.run_id, reason.to_string()));
                 }
             }
         }
@@ -2212,7 +2252,7 @@ impl Supervisor {
         let mut index: HashMap<EngineKey, usize> = HashMap::new();
         let mut preferred: Vec<(EngineKey, i64)> = Vec::new();
         let now = cereyan_core::now_micros();
-        let horizon = now + crate::scheduler::PREWARM_SECS * 1_000_000;
+        let horizon = now + DEMAND_HORIZON_SECS * 1_000_000;
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let resources = self.resources.lock().unwrap_or_else(|e| e.into_inner());
         // What runs earlier in line would take: a run counts as demand only if
@@ -2972,6 +3012,7 @@ impl Supervisor {
                 module: e.key.module.clone(),
                 run_id: e.current_run,
                 since_secs: e.run_since.unwrap_or(e.spawned_at).elapsed().as_secs(),
+                running_tasks: Vec::new(),
             })
             .collect();
         engines.sort_by(|a, b| a.id.cmp(&b.id));
@@ -3476,7 +3517,7 @@ mod tests {
 
     fn sup(max: usize) -> Supervisor {
         let config: ServeConfig = serde_json::from_value(json!({
-            "home": std::env::temp_dir(),
+            "home": std::env::temp_dir(), "engine_scope": "module",
             "max_engines": max,
         }))
         .unwrap();
@@ -4020,10 +4061,7 @@ mod resources_tests {
         r.acquire(1, &[("tag:a".into(), 1.0)]);
         assert_eq!(r.can_acquire(&[("tag:b".into(), 1.0)]), None);
         // The name that is exhausted is the one reported.
-        assert_eq!(
-            r.can_acquire(&[("tag:a".into(), 1.0)]),
-            Some("tag:a".to_string())
-        );
+        assert_eq!(r.can_acquire(&[("tag:a".into(), 1.0)]), Some("tag:a"));
         // With the limit raised, it is acquirable again.
         r.insert_total("tag:*", 2.0);
         assert_eq!(r.can_acquire(&[("tag:a".into(), 1.0)]), None);
@@ -4038,7 +4076,7 @@ mod resources_tests {
             ("tag:b".to_string(), 1.0), // blocked
             ("tag:c".to_string(), 1.0),
         ];
-        assert_eq!(r.can_acquire(&needs), Some("tag:b".to_string()));
+        assert_eq!(r.can_acquire(&needs), Some("tag:b"));
     }
 }
 
@@ -4177,7 +4215,7 @@ mod idle_key_tests {
 
     fn sup_with_cap(max: usize) -> Supervisor {
         let config: ServeConfig = serde_json::from_value(json!({
-            "home": std::env::temp_dir(),
+            "home": std::env::temp_dir(), "engine_scope": "module",
             "max_engines": max,
         }))
         .unwrap();
@@ -4427,7 +4465,7 @@ mod busy_count_tests {
     fn sup_with_engines(specs: &[(&str, bool, bool)]) -> Supervisor {
         // (module, busy, exit_requested)
         let config: ServeConfig = serde_json::from_value(serde_json::json!({
-            "home": std::env::temp_dir(),
+            "home": std::env::temp_dir(), "engine_scope": "module",
             "max_engines": 64,
         }))
         .unwrap();
@@ -4503,7 +4541,7 @@ mod busy_count_tests {
     #[test]
     fn no_engines_counts_zero() {
         let config: ServeConfig = serde_json::from_value(serde_json::json!({
-            "home": std::env::temp_dir(), "max_engines": 4,
+            "home": std::env::temp_dir(), "engine_scope": "module", "max_engines": 4,
         }))
         .unwrap();
         assert_eq!(Supervisor::new(&config).engines_busy_count(), 0);
@@ -4569,7 +4607,7 @@ mod resource_row_tests {
 
     fn sup(max: usize) -> Supervisor {
         let config: ServeConfig = serde_json::from_value(json!({
-            "home": std::env::temp_dir(),
+            "home": std::env::temp_dir(), "engine_scope": "module",
             "max_engines": max,
         }))
         .unwrap();
@@ -4580,7 +4618,7 @@ mod resource_row_tests {
     /// in use that was never declared.
     fn sup_with_resources() -> Supervisor {
         let config: ServeConfig = serde_json::from_value(json!({
-            "home": std::env::temp_dir(),
+            "home": std::env::temp_dir(), "engine_scope": "module",
             "max_engines": 4,
             "resources": {
                 "cpu": 4,
@@ -4793,7 +4831,8 @@ mod lifecycle_tests {
     use super::*;
 
     fn sup_with(max: usize, extra: serde_json::Value) -> Supervisor {
-        let mut config = json!({"home": std::env::temp_dir(), "max_engines": max});
+        let mut config =
+            json!({"home": std::env::temp_dir(), "engine_scope": "module", "max_engines": max});
         if let (Some(c), Some(e)) = (config.as_object_mut(), extra.as_object()) {
             c.extend(e.clone());
         }
@@ -5507,9 +5546,10 @@ mod observability_tests {
     use super::*;
 
     fn sup() -> Supervisor {
-        let config: ServeConfig =
-            serde_json::from_value(json!({"home": std::env::temp_dir(), "max_engines": 4}))
-                .unwrap();
+        let config: ServeConfig = serde_json::from_value(
+            json!({"home": std::env::temp_dir(), "engine_scope": "module", "max_engines": 4}),
+        )
+        .unwrap();
         Supervisor::new(&config)
     }
 
@@ -5621,7 +5661,8 @@ mod warm_engine_tests {
     use super::*;
 
     fn sup_with(extra: serde_json::Value) -> Supervisor {
-        let mut config = json!({"home": std::env::temp_dir(), "max_engines": 1});
+        let mut config =
+            json!({"home": std::env::temp_dir(), "engine_scope": "module", "max_engines": 1});
         if let (Some(c), Some(e)) = (config.as_object_mut(), extra.as_object()) {
             c.extend(e.clone());
         }
@@ -6314,15 +6355,28 @@ mod warm_engine_tests {
     fn warm_engines_default_to_one_per_module_capped() {
         // The spec's scenarios: 9 modules on 4 CPUs with 2 processors; 2
         // modules with 1; a configured value below the processors.
-        assert_eq!(resolve_warm_engines(None, 9, 2, 4), 8);
-        assert_eq!(resolve_warm_engines(None, 2, 1, 4), 2);
-        assert_eq!(resolve_warm_engines(Some(1), 5, 3, 4), 3);
+        assert_eq!(resolve_warm_engines(None, 9, 2, 0, 4), 8);
+        assert_eq!(resolve_warm_engines(None, 2, 1, 0, 4), 2);
+        assert_eq!(resolve_warm_engines(Some(1), 5, 3, 0, 4), 3);
         assert_eq!(
-            resolve_warm_engines(Some(20), 5, 3, 4),
+            resolve_warm_engines(Some(20), 5, 3, 0, 4),
             20,
             "configured, used as given"
         );
-        assert_eq!(resolve_warm_engines(None, 0, 1, 4), 1, "nothing served yet");
+        assert_eq!(
+            resolve_warm_engines(None, 0, 1, 0, 4),
+            1,
+            "nothing served yet"
+        );
+        // A flow that holds an engine without a processor gets one of its own:
+        // one project, one processor and a watcher make two warm engines.
+        assert_eq!(resolve_warm_engines(None, 1, 1, 1, 4), 2);
+        assert_eq!(resolve_warm_engines(None, 1, 4, 1, 4), 5);
+        assert_eq!(
+            resolve_warm_engines(Some(1), 1, 1, 1, 4),
+            1,
+            "configured, used as given"
+        );
         // Through the supervisor, with the CPU clamp on processors.
         let s = sup_with(json!({"max_engines": 1, "module_count": 3}));
         assert_eq!(
@@ -6566,9 +6620,10 @@ mod processor_cap_tests {
     use super::*;
 
     fn sup(max: usize) -> Supervisor {
-        let config: ServeConfig =
-            serde_json::from_value(json!({"home": std::env::temp_dir(), "max_engines": max}))
-                .unwrap();
+        let config: ServeConfig = serde_json::from_value(
+            json!({"home": std::env::temp_dir(), "engine_scope": "module", "max_engines": max}),
+        )
+        .unwrap();
         Supervisor::new(&config)
     }
 

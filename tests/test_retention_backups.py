@@ -31,6 +31,15 @@ def step(n: int):
 def quick(n: int = 1):
     step(n)
 
+@task
+def big(n: int):
+    return "x" * 10_000
+
+@app.flow
+def bulky(n: int = 1):
+    step(n)
+    big(n)
+
 @app.flow
 def boom():
     raise ValueError("kaboom")
@@ -145,7 +154,7 @@ def test_backups_scheduled_on_demand_and_cli(srv, isolated_home, run_cli):
     third = c._request("POST", "/api/database/backup")
     names = sorted(os.listdir(backups))
     assert names == [os.path.basename(third["path"])], names
-    # A pre-migration copy in the same directory is never pruned.
+    # A file of another name in the same directory is never pruned.
     with open(os.path.join(backups, "pre-migration-v9-20260101-000000.sqlite"), "wb"):
         pass
     c._request("POST", "/api/database/backup")
@@ -177,50 +186,48 @@ def test_cli_backup_without_a_server(isolated_home, run_cli, write_module):
     db.close()
 
 
-def test_pre_migration_copy_is_written_before_upgrading(isolated_home, run_cli, write_module):
-    path = write_module("mig", PIPELINE)
-    env = dict(os.environ, CEREYAN_HOME=str(isolated_home))
-    subprocess.run([sys.executable, "-m", "cereyan", "run", f"{path}:quick"], env=env, capture_output=True, text=True, check=True)
+def test_a_3x_database_is_refused_and_left_untouched(isolated_home, run_cli):
+    """4.0 does not open a database written by 3.x: it says so and changes nothing."""
+    os.makedirs(str(isolated_home), exist_ok=True)
     db_path = os.path.join(str(isolated_home), "db.sqlite")
     db = sqlite3.connect(db_path)
-    (version,) = db.execute("PRAGMA user_version").fetchone()
-    # Pretend the store is one schema behind: undo migration 0017 so it can run again.
-    db.executescript(
-        "DROP TABLE worker_flow; DROP TABLE worker; DROP INDEX run_host_start;"
-        "ALTER TABLE run DROP COLUMN host; ALTER TABLE run DROP COLUMN processor;"
-        "ALTER TABLE run DROP COLUMN lease; ALTER TABLE run DROP COLUMN source_hash;"
-    )
-    db.execute(f"PRAGMA user_version = {version - 1}")
+    db.executescript("CREATE TABLE run (id INTEGER PRIMARY KEY); PRAGMA user_version = 26;")
     db.commit()
     db.close()
+    with open(db_path, "rb") as fh:
+        before = fh.read()
     result = run_cli("runs", "ls")
-    backups = os.path.join(str(isolated_home), "backups")
-    copies = [n for n in os.listdir(backups)] if os.path.isdir(backups) else []
-    assert any(n.startswith(f"pre-migration-v{version - 1}-") for n in copies), (result.stdout, result.stderr, copies)
-    assert "pre-migration" in result.stderr
-    db = sqlite3.connect(db_path)
-    assert db.execute("PRAGMA user_version").fetchone()[0] == version
-    db.close()
-
+    assert result.returncode != 0
+    assert "earlier version of cereyan" in result.stderr, result.stderr
+    assert "db.sqlite" in result.stderr and "move it aside" in result.stderr, result.stderr
+    with open(db_path, "rb") as fh:
+        assert fh.read() == before
+    assert not os.path.isdir(os.path.join(str(isolated_home), "backups"))
 
 def test_checkpoint_retention_removes_old_files_and_references(srv, isolated_home):
     c = srv.client
-    done = c.run("quick", n=7)
+    done = c.run("bulky", n=7)
     srv.wait_run(done["id"])
-    tasks = c.task_runs(done["id"])
-    ref = tasks[0]["result_ref"]
+    tasks = {t["name"]: t for t in c.task_runs(done["id"])}
+    # A small result is checkpointed in the store; a large one in a file.
+    assert tasks["step"]["result_ref"] == "inline"
+    ref = tasks["big"]["result_ref"]
     storage = os.path.join(str(isolated_home), "storage")
     path = os.path.join(storage, ref)
     assert ref.startswith("ckpt-") and os.path.exists(path)
-    # Young: the pass leaves it alone.
+
+    def refs():
+        return {t["name"]: t["result_ref"] for t in c.task_runs(done["id"])}
+
+    # Young: the pass leaves both alone.
     time.sleep(3)
-    assert os.path.exists(path) and c.task_runs(done["id"])[0]["result_ref"] == ref
-    # Two days old, with a one-day horizon: the reference and the file go.
+    assert os.path.exists(path) and refs() == {"step": "inline", "big": ref}
+    # Two days old, with a one-day horizon: both references and the file go.
     age(isolated_home, [done["id"]], 2)
     old = time.time() - 3 * 86_400
     os.utime(path, (old, old))
     saved = c._request("PATCH", "/api/settings", body={"retain_checkpoints_days": 1})
     assert saved["retain_checkpoints_days"] == 1
     assert wait_for(lambda: not os.path.exists(path), timeout=15)
-    assert wait_for(lambda: c.task_runs(done["id"])[0]["result_ref"] is None, timeout=15)
+    assert wait_for(lambda: refs() == {"step": None, "big": None}, timeout=15)
     assert c.task_runs(done["id"])[0]["input_hash"]

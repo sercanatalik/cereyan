@@ -67,6 +67,11 @@ pub struct ServeConfig {
     /// is warned about at startup. 0 when unknown.
     #[serde(default)]
     pub module_count: usize,
+    /// Served flows that hold an engine without a processor
+    /// (`holds_processor=False`, not isolated): each adds a warm engine to the
+    /// default, so its run does not take the engine the others need.
+    #[serde(default)]
+    pub unheld_flows: usize,
     /// What a warm engine serves: one module (the default) or every module of
     /// its source directory (`[server] engine_scope = "project"`).
     #[serde(default)]
@@ -180,7 +185,9 @@ pub struct ServeConfig {
     /// `[agents]` in cereyan.toml: what a UI-defined agent may start or reach.
     #[serde(default)]
     pub agents: api::agents::AgentsConfig,
-    /// What agents may be given on this host, computed by Python at start.
+    /// What agents may be given on this host, computed by Python: the whole
+    /// catalogue, or `{"pending": true}` when it follows through
+    /// `Server::set_agent_catalogue` a moment after start.
     #[serde(default)]
     pub agent_catalogue: serde_json::Value,
     /// What this host can run beyond flows, such as the Pydantic AI version.
@@ -252,13 +259,14 @@ fn default_port() -> u16 {
 fn default_python() -> String {
     "python3".into()
 }
-/// What a warm engine serves: `module` keys engines by module, `project` by
-/// source directory, so one engine runs flows of every module there.
+/// What a warm engine serves: `project`, the default, keys engines by source
+/// directory, so one engine runs flows of every module there; `module` keys
+/// them by module, for modules that must not share an interpreter.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EngineScope {
-    #[default]
     Module,
+    #[default]
     Project,
 }
 
@@ -291,6 +299,16 @@ pub enum ServerError {
 }
 
 /// A running server. Dropping it does not stop it; call `stop`.
+/// The TCP listener with Nagle's algorithm off on every accepted connection.
+fn nodelay(
+    listener: tokio::net::TcpListener,
+) -> impl axum::serve::Listener<Io = tokio::net::TcpStream, Addr = SocketAddr> {
+    use axum::serve::ListenerExt;
+    listener.tap_io(|stream| {
+        let _ = stream.set_nodelay(true);
+    })
+}
+
 pub struct Server {
     addr: SocketAddr,
     state: Arc<AppState>,
@@ -300,6 +318,12 @@ pub struct Server {
 }
 
 impl Server {
+    /// Set what agents may be given on this host, for a server started with
+    /// its catalogue marked pending. The first call wins.
+    pub fn set_agent_catalogue(&self, catalogue: serde_json::Value) {
+        let _ = self.state.agent_catalogue.set(catalogue);
+    }
+
     /// Bind, reconcile, and start serving on a dedicated runtime thread.
     pub fn start(
         config: ServeConfig,
@@ -326,7 +350,14 @@ impl Server {
             config.token = Some(auth::generate_token());
         }
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
+            // At least four; more on a machine that has them. Engines, workers,
+            // the UI and every open stream share these threads.
+            .worker_threads(
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .clamp(4, 16),
+            )
             .thread_name("cereyan-server")
             .enable_all()
             .build()?;
@@ -550,9 +581,14 @@ impl Server {
                         None
                     };
                     let tcp = axum::ServiceExt::<axum::extract::Request>::into_make_service(tcp);
-                    let serve = axum::serve(listener, tcp).with_graceful_shutdown(async move {
-                        let _ = rx.wait_for(|v| *v).await;
-                    });
+                    // Requests and replies here are small and come in pairs. With
+                    // Nagle's algorithm on, a reply written in two pieces waits for
+                    // the peer's delayed acknowledgement: tens of milliseconds on
+                    // an engine's transition, and so between two short runs.
+                    let serve =
+                        axum::serve(nodelay(listener), tcp).with_graceful_shutdown(async move {
+                            let _ = rx.wait_for(|v| *v).await;
+                        });
                     if let Err(e) = serve.await {
                         eprintln!("cereyan server error: {e}");
                     }

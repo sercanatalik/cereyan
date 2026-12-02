@@ -48,9 +48,45 @@ def storage_dir(home: str) -> str:
     return path
 
 
+_BYTES = (bytes, bytearray, memoryview)
+_PLAIN = (bool, int, float, str, type(None))
+
+
+def _canonical(value: Any) -> Any:
+    """``value`` as JSON-compatible data that is the same for equal inputs.
+
+    As `params.to_json_value`, with three differences that matter to a hash.
+    Bytes become a digest of themselves, not text: turning a megabyte of them
+    into JSON first cost more than the task that takes them. A set is put in
+    order, since its own order changes from process to process. And a value JSON
+    cannot take becomes a digest of its pickle, not its ``repr``: a ``repr`` may
+    leave state out (two different large frames print the same shortened table)
+    and would have matched one checkpoint to both.
+    """
+    if isinstance(value, _PLAIN):
+        return value
+    if isinstance(value, _BYTES):
+        return "bytes:" + hashlib.sha256(value).hexdigest()
+    if isinstance(value, dict):
+        return {str(k): _canonical(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_canonical(v) for v in value]
+    if isinstance(value, (set, frozenset)):
+        return sorted((_canonical(v) for v in value), key=lambda item: json.dumps(item, sort_keys=True, default=str))
+    rendered = _params.to_json_value(value)
+    if isinstance(rendered, str) and not isinstance(value, str) and rendered == repr(value):
+        try:
+            return "pickle:" + hashlib.sha256(pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL)).hexdigest()
+        except Exception:  # noqa: BLE001 - not everything pickles; its repr is what is left
+            return rendered
+    if isinstance(rendered, (dict, list)):
+        return _canonical(rendered)
+    return rendered
+
+
 def _hash_inputs(values: dict[str, Any]) -> str:
     try:
-        payload = json.dumps(_params.to_json_value(values), sort_keys=True, default=repr).encode()
+        payload = json.dumps(_canonical(values), sort_keys=True, default=repr).encode()
     except TypeError:
         payload = repr(sorted(values.items())).encode()
     return hashlib.sha256(payload).hexdigest()
@@ -79,6 +115,36 @@ def encode(value: Any, serializer: str = "pickle") -> bytes:
     if serializer == "json":
         return json.dumps(_params.to_json_value(value)).encode()
     return pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL)
+
+
+#: A checkpoint whose encoded result is at most this many bytes is kept in the
+#: store with the task run, inside its reference; a larger one gets a file.
+INLINE_MAX = 2048
+
+_INLINE = "inline:"
+
+
+def inline_ref(payload: bytes, serializer: str = "pickle") -> str:
+    """A checkpoint reference that carries the encoded result itself (see `encode`)."""
+    import base64
+
+    return f"{_INLINE}{PYTHON_VERSION}:{serializer}:{base64.b64encode(payload).decode('ascii')}"
+
+
+def _read_inline(ref: str) -> tuple[bool, Any]:
+    """(hit, value) for a reference made by `inline_ref`; another Python version is a miss."""
+    import base64
+
+    try:
+        _, python, serializer, body = ref.split(":", 3)
+        if python != PYTHON_VERSION:
+            return False, None
+        data = base64.b64decode(body)
+        if serializer == "json":
+            return True, json.loads(data.decode())
+        return True, pickle.loads(data)
+    except Exception:  # noqa: BLE001 - an unreadable checkpoint is a miss
+        return False, None
 
 
 def checkpoint_key(run_external_id: str, task_run_external_id: str) -> str:
@@ -137,7 +203,12 @@ class ResultStore:
         return self._write_bytes(key, json.dumps(header).encode() + b"\n" + payload)
 
     def read(self, key: str) -> tuple[bool, Any]:
-        """Return (hit, value). Version mismatch and expiry count as misses."""
+        """Return (hit, value). Version mismatch and expiry count as misses.
+
+        ``key`` may be a checkpoint reference that carries its result (`inline_ref`).
+        """
+        if key.startswith(_INLINE):
+            return _read_inline(key)
         data = self._read_bytes(key)
         if data is None:
             return False, None

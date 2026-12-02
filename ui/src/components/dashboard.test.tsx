@@ -6,6 +6,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { ProjectProvider } from "@/lib/project";
 import { routeTree } from "@/routeTree.gen";
+import { summariseRuns } from "@/test-summary";
 
 // The API client captures globalThis.fetch when it loads, so the stub must exist first.
 const fetchMock = vi.hoisted(() => {
@@ -95,6 +96,10 @@ beforeEach(() => {
     const p = url.pathname;
     calls.push(p + url.search);
     if (p === "/api/counts") return json({ runs: counts, task_runs: {}, active: 0, flows: {} });
+    if (p === "/api/flows/names")
+      return json(
+        flows.map((f: any) => ({ id: f.id, project: f.project, name: f.name, group: f.group ?? f.project })),
+      );
     if (p === "/api/flows") return json(flows);
     if (p === "/api/queue")
       return json({
@@ -104,6 +109,7 @@ beforeEach(() => {
         paused_loops: [],
         processors: { cap: 4, count: 4, hosts: [], items: [], source: "settings" },
       });
+    if (p === "/api/runs/summary") return json(summariseRuns(runs, url.searchParams, NOW));
     if (p === "/api/runs") {
       if (url.searchParams.get("state_type") === "Scheduled")
         return json({ items: upcoming.slice(0, Number(url.searchParams.get("limit"))), next_cursor: null });
@@ -118,7 +124,9 @@ beforeEach(() => {
         logger: "cereyan",
         timestamp: NOW - MINUTE,
       }));
-      return json({ items, next_cursor: null });
+      // Newest first when asked, as the server answers, with the total.
+      const ordered = url.searchParams.get("order") === "desc" ? items.slice().reverse() : items;
+      return json({ items: ordered, next_cursor: null, total: items.length });
     }
     const runMatch = /^\/api\/runs\/(\d+)$/.exec(p);
     if (runMatch) {
@@ -197,19 +205,19 @@ test("a crash appears in the stat card within one refetch", async () => {
   await screen.findByTestId("count-total");
   expect(screen.queryByTestId("count-Crashed")).toBeNull();
   runs = [...runs, run(2, "broke-down", "Crashed")];
-  await act(() => client.refetchQueries({ queryKey: ["runs", "dashboard"] }));
+  await act(() => client.refetchQueries({ queryKey: ["run-summary"] }));
   expect(await screen.findByTestId("count-Crashed")).toHaveTextContent("1");
 });
 
 test("switching the range refetches counts and lists without leaving the page", async () => {
   const { router } = mount();
   await screen.findByTestId("count-total");
-  const before = calls.filter((c) => c.startsWith("/api/runs?") && c.includes("start_after")).length;
+  const before = calls.filter((c) => c.startsWith("/api/runs/summary?") && c.includes("start_after")).length;
   fireEvent.click(screen.getByRole("button", { name: /Date range/ }));
   fireEvent.click(await screen.findByText("Past 7 days"));
   await waitFor(() =>
     expect(
-      calls.filter((c) => c.startsWith("/api/runs?") && c.includes("start_after")).length,
+      calls.filter((c) => c.startsWith("/api/runs/summary?") && c.includes("start_after")).length,
     ).toBeGreaterThan(before),
   );
   expect(router.state.location.pathname).toBe("/");
@@ -231,7 +239,7 @@ test("progress updates live: a running run's task bar advances within one refetc
   const { client } = mount();
   expect(await screen.findByTestId("task-progress")).toHaveTextContent("1 of 4 tasks");
   runs = [run(5, "busy-bee", "Running", { task_counts: { Completed: 2, Running: 1, Pending: 1 } })];
-  await act(() => client.refetchQueries({ queryKey: ["runs", "dashboard"] }));
+  await act(() => client.refetchQueries({ queryKey: ["run-summary"] }));
   await waitFor(() => expect(screen.getByTestId("task-progress")).toHaveTextContent("2 of 4 tasks"));
 });
 
@@ -313,7 +321,7 @@ test("a completed run appears first in Recently completed within one refetch, st
   const card = await screen.findByTestId("recently-completed");
   await waitFor(() => expect(within(card).getAllByTestId("completed-name")).toHaveLength(8));
   runs = [...runs, run(50, "fresh-one", "Completed", { end_time: NOW })];
-  await act(() => client.refetchQueries({ queryKey: ["runs", "dashboard"] }));
+  await act(() => client.refetchQueries({ queryKey: ["run-summary"] }));
   await waitFor(() =>
     expect(within(card).getAllByTestId("completed-name")[0]).toHaveTextContent("fresh-one"),
   );

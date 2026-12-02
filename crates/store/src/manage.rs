@@ -160,6 +160,7 @@ impl Store {
 
     /// Write a consistent copy of the database to
     /// `<home>/backups/db-<YYYYMMDD-HHMMSS>.sqlite` (UTC) and return its path.
+    /// Writes are not held up while the copy is made.
     pub fn backup(&self) -> Result<PathBuf> {
         let dir = self.home().join(BACKUP_DIR);
         std::fs::create_dir_all(&dir)?;
@@ -170,18 +171,19 @@ impl Store {
             path = dir.join(format!("db-{stamp}-{n}.sqlite"));
             n += 1;
         }
+        // A connection of its own, not the writer: the copy reads one snapshot
+        // of the database from start to end, and in WAL mode writes carry on
+        // beside it. Everything acknowledged before this call is in the copy.
         let target = path.to_string_lossy().into_owned();
-        self.write(|reply| WriteCommand::BackupTo {
-            path: target,
-            reply,
-        })?;
+        let conn = crate::open::open_reader(&self.home().join(crate::DB_FILE))?;
+        conn.execute("VACUUM INTO ?1", [target.as_str()])?;
         Ok(path)
     }
 
     /// The scheduled and on-demand copies, `db-*.sqlite`, oldest first by
     /// modification time, then by name: two copies within one second differ
     /// only by a `-n` suffix, which does not sort in the order they were made.
-    /// Pre-migration copies carry another prefix and are not listed.
+    /// A file of any other name in the directory is not listed.
     pub fn list_backups(&self) -> Result<Vec<PathBuf>> {
         let dir = self.home().join(BACKUP_DIR);
         let mut out: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();

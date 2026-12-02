@@ -520,7 +520,25 @@ pub async fn create_agent(
 
 #[utoipa::path(get, path = "/api/agents/catalogue", responses((status = 200, description = "What agents on this server may be given", body = Object)))]
 pub async fn catalogue(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let mut out = state.config.agent_catalogue.clone();
+    // A catalogue marked pending is still being worked out by the host, a
+    // moment after start: wait for it rather than answer that nothing is installed.
+    let pending = state
+        .config
+        .agent_catalogue
+        .get("pending")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if pending {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while state.agent_catalogue.get().is_none() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+    let mut out = match state.agent_catalogue.get() {
+        Some(catalogue) => catalogue.clone(),
+        None if pending => json!({"installed": false}),
+        None => state.config.agent_catalogue.clone(),
+    };
     if !out.is_object() {
         out = json!({"installed": false});
     }

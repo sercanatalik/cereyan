@@ -168,7 +168,10 @@ def test_offline_published_state_does_not_move_backwards(store):
     original = backends.StoreBackend.__init__
 
     def spying_init(self, s, *args, **kwargs):
-        original(self, Spy(), *args, **kwargs)
+        # The backend builds its report buffer on the real store; the spy
+        # stands in for the direct writes after that.
+        original(self, s, *args, **kwargs)
+        self.store = Spy()
 
     backends.StoreBackend.__init__ = spying_init
     try:

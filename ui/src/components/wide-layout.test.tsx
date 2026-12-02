@@ -6,6 +6,7 @@ import { beforeEach, expect, test, vi } from "vitest";
 import { ProjectProvider } from "@/lib/project";
 import { eventDotClass } from "@/routes/events";
 import { routeTree } from "@/routeTree.gen";
+import { summariseRuns } from "@/test-summary";
 import { Page } from "./shell";
 
 // The API client captures globalThis.fetch when it loads, so the stub must exist first.
@@ -107,6 +108,7 @@ beforeEach(() => {
       return json([{ id: 1, name: "etl", project: "proj", live: true, recent_runs: [] }]);
     if (p === "/api/events") return json({ items: EVENTS, next_cursor: null });
     if (p === "/api/counts") return json({ runs: { Running: 1 }, task_runs: {}, active: 1, flows: {} });
+    if (p === "/api/runs/summary") return json(summariseRuns(RUNS, url.searchParams, NOW));
     if (p === "/api/runs")
       return json({
         items: url.searchParams.get("state_type") === "Scheduled" ? [] : RUNS,

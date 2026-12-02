@@ -677,9 +677,11 @@ def test_checkpoints_replay_retries_only_when_asked(store, isolated_home):
     run, tasks = last_run(store)
     assert run["state"]["type"] == "Completed"
     by_pass = {(t["pass"], t["dynamic_key"]): t for t in tasks}
-    assert by_pass[(0, "load-0")]["result_ref"].startswith("ckpt-") and by_pass[(0, "load-0")]["input_hash"]
+    # A small result is checkpointed in the store, with no file of its own.
+    assert by_pass[(0, "load-0")]["result_ref"] == "inline" and by_pass[(0, "load-0")]["input_hash"]
     assert by_pass[(1, "load-0")]["state"]["name"] == "Completed"
-    assert os.path.exists(os.path.join(str(isolated_home), "storage", by_pass[(0, "load-0")]["result_ref"]))
+    storage = os.path.join(str(isolated_home), "storage")
+    assert not os.path.isdir(storage) or os.listdir(storage) == []
 
     calls.clear()
 
@@ -693,7 +695,7 @@ def test_checkpoints_replay_retries_only_when_asked(store, isolated_home):
     run, tasks = last_run(store)
     replayed = next(t for t in tasks if t["pass"] == 1 and t["dynamic_key"] == "load-0")
     assert replayed["state"]["name"] == "Replayed" and replayed["state"]["type"] == "Completed"
-    assert replayed["state"]["message"].startswith("checkpoint ckpt-")
+    assert replayed["state"]["message"].startswith("checkpoint inline")
     events = json.loads(store.query_events(json.dumps({"run_id": run["id"], "name": "task_run.replayed"})))["items"]
     assert len(events) == 1
 

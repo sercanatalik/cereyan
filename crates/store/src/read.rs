@@ -30,6 +30,12 @@ static SQL_RUN_NAME_EXISTS: LazyLock<String> =
 static SQL_GET_RUN: LazyLock<String> = LazyLock::new(|| {
     format!("SELECT {RUN_COLUMNS} FROM run r JOIN flow f ON f.id = r.flow_id WHERE r.id = ?1")
 });
+static SQL_GET_RUN_BARE: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT {} FROM run r JOIN flow f ON f.id = r.flow_id WHERE r.id = ?1",
+        *crate::row::RUN_COLUMNS_BARE
+    )
+});
 static SQL_GET_RUN_BY_EXTERNAL_ID: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT {RUN_COLUMNS} FROM run r JOIN flow f ON f.id = r.flow_id WHERE r.external_id = ?1"
@@ -526,13 +532,38 @@ pub struct LogFilter {
     pub search: Option<String>,
     #[serde(default)]
     pub limit: Option<usize>,
+    /// Return rows with id below this: the cursor of a log read from its end.
+    #[serde(default)]
+    pub before_id: Option<i64>,
+    /// Newest first. A log is read oldest first without it.
+    #[serde(default)]
+    pub descending: bool,
+    /// Also count the lines that match the run or task run, level and search,
+    /// whatever the cursors and the limit.
+    #[serde(default)]
+    pub count: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct LogsPage {
     pub items: Vec<Log>,
+    /// The id to continue from: `after` for a log read oldest first, `before`
+    /// for one read newest first. Absent on the last page.
     pub next_cursor: Option<i64>,
+    /// How many lines match in all, on a page asked for from an end of the log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<i64>,
+}
+
+/// One group of a run summary: the runs of one state type, late or not, that
+/// began in one bin.
+#[derive(Clone, Debug)]
+pub struct RunSummaryRow {
+    pub state_type: String,
+    pub late: bool,
+    pub bin: i64,
+    pub count: i64,
 }
 
 fn list_or_csv<'de, D: serde::Deserializer<'de>>(
@@ -716,6 +747,17 @@ fn timeline_run_row_from(row: &rusqlite::Row<'_>) -> rusqlite::Result<TimelineRu
     })
 }
 
+/// A flow as a list names it. See [`Store::flow_name_list`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct FlowName {
+    pub id: i64,
+    pub project: String,
+    pub name: String,
+    /// The group the flow declared, else its project.
+    pub group: String,
+}
+
 /// A flow's identity, for labelling metric series. See [`Store::flow_labels`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FlowLabel {
@@ -746,8 +788,9 @@ pub struct RunEventContext {
 }
 
 impl Store {
-    pub fn list_runs(&self, filter: &ListRunsFilter) -> Result<RunsPage> {
-        let limit = filter.limit.unwrap_or(50).clamp(1, 500);
+    /// The runs a filter selects, as the conditions over `run r JOIN flow f`:
+    /// what the runs list and the run summary both read.
+    fn runs_matching(filter: &ListRunsFilter) -> Query {
         let mut q = Query::new();
         if let Some(p) = &filter.project {
             q.push("f.project = ?", SqlValue::Text(p.clone()));
@@ -824,6 +867,67 @@ impl Store {
         if let Some(t) = filter.scheduled_after {
             q.push("r.scheduled_time >= ?", SqlValue::Integer(t));
         }
+        q
+    }
+
+    /// When the earliest run a filter selects began, if it selects any: where
+    /// a summary of all time starts.
+    pub fn earliest_run_start(&self, filter: &ListRunsFilter) -> Result<Option<i64>> {
+        let q = Self::runs_matching(filter);
+        let sql = format!(
+            "SELECT MIN(COALESCE(r.start_time, r.created_at))
+             FROM run r JOIN flow f ON f.id = r.flow_id {}",
+            q.where_sql()
+        );
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(&sql)?;
+            Ok(stmt.query_row(params_from_iter(q.args.iter()), |r| r.get(0))?)
+        })
+    }
+
+    /// Counts of the runs a filter selects, by state type and by which of
+    /// `bins` equal parts of `start..end` they began in, with the runs marked
+    /// Late counted apart. One grouped read, whatever the number of runs: the
+    /// dashboard used to fetch the newest 500 in full and count those.
+    pub fn run_summary(
+        &self,
+        filter: &ListRunsFilter,
+        start: i64,
+        end: i64,
+        bins: usize,
+    ) -> Result<Vec<RunSummaryRow>> {
+        let q = Self::runs_matching(filter);
+        let bins = bins.clamp(1, 240) as i64;
+        let span = (end - start).max(1);
+        let sql = format!(
+            "SELECT COALESCE(r.state_type, 'Scheduled') AS st,
+                    COALESCE(r.state_name, '') = 'Late' AS late,
+                    MIN({bins} - 1, MAX(0,
+                        (COALESCE(r.start_time, r.created_at) - {start}) * {bins} / {span})) AS bin,
+                    COUNT(*)
+             FROM run r JOIN flow f ON f.id = r.flow_id {}
+             GROUP BY st, late, bin",
+            q.where_sql()
+        );
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let rows = stmt
+                .query_map(params_from_iter(q.args.iter()), |r| {
+                    Ok(RunSummaryRow {
+                        state_type: r.get(0)?,
+                        late: r.get(1)?,
+                        bin: r.get(2)?,
+                        count: r.get(3)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn list_runs(&self, filter: &ListRunsFilter) -> Result<RunsPage> {
+        let limit = filter.limit.unwrap_or(50).clamp(1, 500);
+        let mut q = Self::runs_matching(filter);
         let sort = filter.sort.as_deref().unwrap_or("created_desc");
         let (order, keyset) = match sort {
             "created_asc" => ("r.id ASC", Some(">")),
@@ -919,6 +1023,45 @@ impl Store {
         self.with_reader(|conn| {
             let mut stmt = conn.prepare_cached(&SQL_GET_RUN)?;
             Ok(stmt.query_row([run_id], run_from_row).optional()?)
+        })
+    }
+
+    /// The row id of the task run with this external id.
+    pub fn task_run_row_id(&self, external_id: &Id) -> Result<Option<i64>> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached("SELECT id FROM task_run WHERE external_id = ?1")?;
+            Ok(stmt
+                .query_row([external_id.as_bytes().as_slice()], |r| r.get(0))
+                .optional()?)
+        })
+    }
+
+    /// A run without the count of its task runs (`task_counts` is empty).
+    ///
+    /// [`get_run`] counts every task run of the run, which is right for a run
+    /// that is shown to someone and wrong on a path taken once per task or per
+    /// event: there the cost of recording one more task grows with the tasks
+    /// the run already has.
+    pub fn get_run_bare(&self, run_id: i64) -> Result<Option<Run>> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(&SQL_GET_RUN_BARE)?;
+            Ok(stmt.query_row([run_id], run_from_row).optional()?)
+        })
+    }
+
+    /// A run's task runs counted by state type, as `Run::task_counts` carries them.
+    pub fn run_task_counts(&self, run_id: i64) -> Result<std::collections::BTreeMap<String, i64>> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT COALESCE(state_type, 'Pending'), COUNT(*) FROM task_run
+                 WHERE run_id = ?1 GROUP BY state_type",
+            )?;
+            let rows = stmt
+                .query_map([run_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
         })
     }
 
@@ -1048,11 +1191,12 @@ impl Store {
     }
 
     /// Task run counts by state name (Skipped and Cached count separately).
+    /// Read from `task_run_total`, which the writer keeps with every create,
+    /// transition and delete of a task run, so this does not read `task_run`.
     pub fn task_run_counts(&self) -> Result<Vec<(String, i64)>> {
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare_cached(
-                "SELECT COALESCE(state_name, 'Pending'), COUNT(*) FROM task_run GROUP BY state_name",
-            )?;
+            let mut stmt =
+                conn.prepare_cached("SELECT state_name, n FROM task_run_total WHERE n > 0")?;
             let rows = stmt
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1180,21 +1324,37 @@ impl Store {
         if let Some(id) = filter.task_run_id {
             q.push("task_run_id = ?", SqlValue::Integer(id));
         }
-        if let Some(after) = filter.after_id {
-            q.push("id > ?", SqlValue::Integer(after));
-        }
         if let Some(level) = filter.min_level {
             q.push("level >= ?", SqlValue::Integer(level as i64));
         }
         if let Some(s) = &filter.search {
             q.push("message LIKE ?", SqlValue::Text(format!("%{s}%")));
         }
+        // The count is of what matches, not of what is left after the cursors.
+        let count_sql = filter
+            .count
+            .then(|| format!("SELECT COUNT(*) FROM log {}", q.where_sql()));
+        let count_args = q.args.clone();
+        if let Some(after) = filter.after_id {
+            q.push("id > ?", SqlValue::Integer(after));
+        }
+        if let Some(before) = filter.before_id {
+            q.push("id < ?", SqlValue::Integer(before));
+        }
         let sql = format!(
-            "SELECT id, run_id, task_run_id, level, logger, timestamp, message FROM log {} ORDER BY id LIMIT {}",
+            "SELECT id, run_id, task_run_id, level, logger, timestamp, message FROM log {} ORDER BY id{} LIMIT {}",
             q.where_sql(),
+            if filter.descending { " DESC" } else { "" },
             limit + 1
         );
         self.with_reader(|conn| {
+            let total = match &count_sql {
+                Some(sql) => Some(
+                    conn.prepare_cached(sql)?
+                        .query_row(params_from_iter(count_args.iter()), |r| r.get(0))?,
+                ),
+                None => None,
+            };
             let mut stmt = conn.prepare_cached(&sql)?;
             let mut items = stmt
                 .query_map(params_from_iter(q.args.iter()), |r| {
@@ -1215,7 +1375,11 @@ impl Store {
             } else {
                 None
             };
-            Ok(LogsPage { items, next_cursor })
+            Ok(LogsPage {
+                items,
+                next_cursor,
+                total,
+            })
         })
     }
 
@@ -1228,6 +1392,57 @@ impl Store {
                 ..Default::default()
             })?
             .items)
+    }
+
+    /// Every flow's id, project, name and resolved group, in name order: what
+    /// a sidebar or a picker lists, with no option, schema or run read.
+    pub fn flow_name_list(&self) -> Result<Vec<FlowName>> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, project, name, COALESCE(flow_group, project) FROM flow ORDER BY project, name",
+            )?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(FlowName {
+                        id: row.get(0)?,
+                        project: row.get(1)?,
+                        name: row.get(2)?,
+                        group: row.get(3)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// The dynamic keys of the task runs running now in each of `run_ids`, at
+    /// most `limit` a run, oldest first.
+    pub fn running_task_keys(
+        &self,
+        run_ids: &[i64],
+        limit: usize,
+    ) -> Result<std::collections::HashMap<i64, Vec<String>>> {
+        let mut out: std::collections::HashMap<i64, Vec<String>> = Default::default();
+        if run_ids.is_empty() {
+            return Ok(out);
+        }
+        let ids: Vec<String> = run_ids.iter().map(|id| id.to_string()).collect();
+        let sql = format!(
+            "SELECT run_id, dynamic_key FROM task_run
+             WHERE run_id IN ({}) AND state_type = 'Running' ORDER BY id",
+            ids.join(",")
+        );
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let keys = out.entry(row.get(0)?).or_default();
+                if keys.len() < limit {
+                    keys.push(row.get(1)?);
+                }
+            }
+            Ok(out)
+        })
     }
 
     /// Every flow's id, project and name.
@@ -2233,7 +2448,11 @@ impl Store {
         let mut q = Query::new();
         if let Some(name) = &filter.name {
             if let Some(prefix) = name.strip_suffix('*') {
-                q.push("kind LIKE ?", SqlValue::Text(format!("{prefix}%")));
+                // A range on the name index. `LIKE 'prefix%'` cannot use it
+                // (LIKE ignores case, the index does not), so a prefix that
+                // matched little read the whole table.
+                q.push("kind >= ?", SqlValue::Text(prefix.to_string()));
+                q.push("kind < ?", SqlValue::Text(format!("{prefix}\u{10FFFF}")));
             } else {
                 q.push("kind = ?", SqlValue::Text(name.clone()));
             }
@@ -2478,7 +2697,11 @@ impl Store {
             q.clauses.push(format!("({})", names.join(" OR ")));
         }
         let sql = format!(
-            "SELECT {EVENT_COLUMNS} FROM event {} ORDER BY id ASC LIMIT {}",
+            // The window is the selective part. Left to itself the planner takes
+            // the name index for `kind = ?` and walks every stored event of that
+            // name; with thousands of them a day that is the whole retention
+            // period for each deadline a rule checks.
+            "SELECT {EVENT_COLUMNS} FROM event INDEXED BY event_time {} ORDER BY id ASC LIMIT {}",
             q.where_sql(),
             limit.clamp(1, 100_000)
         );

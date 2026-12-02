@@ -20,10 +20,12 @@ pub use manage::{ProjectCounts, ProjectRow, TableCounts, BACKUP_DIR};
 pub use migrations::latest_version as latest_schema_version;
 pub use read::{
     checkpoint_seed_key, effect_seed_key, lineage_key, ArtifactFilter, ArtifactsPage, Checkpoint,
-    EffectRow, EventFilter, EventsPage, FlowLabel, LatestRunMark, QueueRun, RecentRun,
+    EffectRow, EventFilter, EventsPage, FlowLabel, FlowName, LatestRunMark, QueueRun, RecentRun,
     RunEventContext, ScheduleRunMark, TaskStateRow, TimelineRunRow,
 };
-pub use read::{ListRunsFilter, ListTaskRunsFilter, LogFilter, LogsPage, RunsPage, TaskRunsPage};
+pub use read::{
+    ListRunsFilter, ListTaskRunsFilter, LogFilter, LogsPage, RunSummaryRow, RunsPage, TaskRunsPage,
+};
 pub use workers::{HostFlowCounts, WorkerRegistration};
 pub use writer::EffectMark;
 pub use writer::{
@@ -49,7 +51,7 @@ pub const DB_FILE: &str = "db.sqlite";
 
 /// Read-only connection pool size. Sized to handle concurrent API requests
 /// (dashboard polling, SSE streams, rule evaluation) without opening ad-hoc
-/// connections. Each connection uses ~2MB of cache; 12 connections ≈ 24MB.
+/// connections. Each connection may hold up to 16 MB of page cache.
 const READ_POOL_SIZE: usize = 12;
 
 /// How long a read waits for a pooled connection before opening one instead.
@@ -79,8 +81,8 @@ impl Store {
         open::ensure_home(home)?;
         let lock = open::take_lock(home)?;
         let db_path = home.join(DB_FILE);
+        migrations::refuse_earlier_major(&db_path)?;
         let write_conn = open::open_writer(&db_path)?;
-        migrations::backup_before_upgrade(&write_conn, home)?;
         migrations::apply(&write_conn)?;
 
         let mut readers = Vec::with_capacity(READ_POOL_SIZE);

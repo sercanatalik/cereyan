@@ -33,13 +33,44 @@ beforeEach(() => {
   logs = [line(1, "first")];
   scrolled.mockReset();
   Element.prototype.scrollIntoView = scrolled;
-  fetchMock.mockImplementation(
-    async () =>
-      new Response(JSON.stringify({ items: logs, next_cursor: null }), {
-        headers: { "content-type": "application/json" },
-      }),
-  );
+  requests = [];
+  fetchMock.mockImplementation(async (input: Request | string) => {
+    const url = new URL(typeof input === "string" ? input : input.url, "http://localhost");
+    requests.push(url.search);
+    return new Response(JSON.stringify(serve(url.searchParams)), {
+      headers: { "content-type": "application/json" },
+    });
+  });
 });
+
+/** The query strings of the log requests made, in order. */
+let requests: string[] = [];
+
+/** The server's log endpoint: both orders, both cursors, a search and a total. */
+function serve(query: URLSearchParams) {
+  const limit = Number(query.get("limit") ?? 1000);
+  const search = query.get("search") ?? "";
+  const matching = logs.filter((l) => l.message.includes(search));
+  const after = Number(query.get("after") ?? 0);
+  const before = query.get("before");
+  const fromEnd = !after && before === null;
+  if (query.get("order") === "desc") {
+    const older = matching.filter((l) => before === null || l.id < Number(before)).reverse();
+    const items = older.slice(0, limit);
+    return {
+      items,
+      next_cursor: older.length > limit ? items[items.length - 1].id : null,
+      ...(fromEnd ? { total: matching.length } : {}),
+    };
+  }
+  const newer = matching.filter((l) => l.id > after);
+  const items = newer.slice(0, limit);
+  return {
+    items,
+    next_cursor: newer.length > limit ? items[items.length - 1].id : null,
+    ...(fromEnd ? { total: matching.length } : {}),
+  };
+}
 afterEach(() => fetchMock.mockReset());
 
 function mount() {
@@ -133,4 +164,63 @@ test("download saves the shown lines as text", async () => {
   });
   expect(text).toMatch(/INFO +flow first\n.*ERROR +flow boom\n$/);
   click.mockRestore();
+});
+
+test("more lines are asked for from the last one held, and appended", async () => {
+  logs = [line(1, "first"), line(2, "second")];
+  mount();
+  await screen.findByText("second");
+  // It opened on the end of the log.
+  expect(requests).toHaveLength(1);
+  expect(requests[0]).toContain("order=desc");
+  await append("third");
+  expect(requests).toHaveLength(2);
+  expect(requests[1]).toContain("after=2");
+  expect(requests[1]).not.toContain("order=desc");
+  await append("fourth");
+  expect(requests[2]).toContain("after=3");
+  expect(screen.getAllByText(/^(first|second|third|fourth)$/).map((e) => e.textContent)).toEqual([
+    "first",
+    "second",
+    "third",
+    "fourth",
+  ]);
+});
+
+test("a long log opens on its end, says how long it is, and loads earlier lines when asked", async () => {
+  logs = Array.from({ length: 2600 }, (_, i) => line(i + 1, `row ${i + 1}`));
+  mount();
+  await screen.findByText("row 2600");
+  // The newest line is there however long the log is; the first is not fetched.
+  expect(screen.queryByText("row 1")).toBeNull();
+  const note = screen.getByTestId("log-earlier");
+  expect(note).toHaveTextContent("Showing the last 500 of 2,600 lines");
+  // A bounded number of rows are drawn, not one per line held.
+  const rows = () => document.querySelectorAll('[data-testid="log-list"] tbody tr').length;
+  expect(rows()).toBeLessThanOrEqual(520);
+  // Earlier lines already held are drawn without a request...
+  fireEvent.click(screen.getByRole("button", { name: "Show earlier lines" }));
+  await screen.findByText("row 1601");
+  expect(requests).toHaveLength(1);
+  // ...and the ones before those are read from the server, a page back.
+  fireEvent.click(screen.getByRole("button", { name: "Show earlier lines" }));
+  await screen.findByText("row 1101");
+  expect(requests).toHaveLength(2);
+  expect(requests[1]).toContain("before=1601");
+  expect(requests[1]).toContain("order=desc");
+});
+
+test("the search box asks the server once the typing pauses", async () => {
+  logs = [line(1, "apple"), line(2, "banana"), line(3, "apricot")];
+  mount();
+  await screen.findByText("banana");
+  const before = requests.length;
+  const box = screen.getByRole("textbox", { name: "Search logs" });
+  for (const text of ["a", "ap", "apr"]) fireEvent.change(box, { target: { value: text } });
+  await waitFor(() => expect(screen.queryByText("banana")).toBeNull());
+  await screen.findByText("apricot");
+  expect(screen.queryByText("apple")).toBeNull();
+  // Three keys, one request.
+  expect(requests.length - before).toBe(1);
+  expect(requests[requests.length - 1]).toContain("search=apr");
 });

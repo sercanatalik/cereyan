@@ -16,6 +16,12 @@ pub struct LogsQuery {
     pub level: Option<String>,
     pub search: Option<String>,
     pub limit: Option<usize>,
+    /// `desc` reads the log from its end, newest line first; `asc`, the
+    /// default, from its start.
+    pub order: Option<String>,
+    /// Return rows with id less than this: the cursor of a log read with
+    /// `order=desc`.
+    pub before: Option<i64>,
 }
 
 fn level_number(text: &str) -> Option<i32> {
@@ -33,6 +39,13 @@ fn level_number(text: &str) -> Option<i32> {
 fn to_filter(q: LogsQuery) -> LogFilter {
     LogFilter {
         after_id: q.after,
+        before_id: q.before,
+        descending: q
+            .order
+            .as_deref()
+            .is_some_and(|o| o.eq_ignore_ascii_case("desc")),
+        // Counted when the log is asked for from an end, not on every page of it.
+        count: q.after.is_none_or(|a| a <= 0) && q.before.is_none(),
         min_level: q.level.as_deref().and_then(level_number),
         search: q.search.filter(|s| !s.is_empty()),
         limit: q.limit,

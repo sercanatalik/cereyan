@@ -159,6 +159,9 @@ fn trigger(run: &cereyan_store::QueueRun) -> String {
     }
 }
 
+/// Running tasks named for each executing run.
+const RUNNING_TASKS: usize = 5;
+
 #[utoipa::path(get, path = "/api/queue", responses((status = 200, body = QueueView)))]
 pub async fn get_queue(State(state): State<Arc<AppState>>) -> ApiResult<Json<QueueView>> {
     let sup = &state.supervisor;
@@ -172,7 +175,8 @@ pub async fn get_queue(State(state): State<Arc<AppState>>) -> ApiResult<Json<Que
         .chain(soon.iter().map(|(id, _)| *id))
         .collect();
     let st = state.clone();
-    let (runs, scheduled) = tokio::task::spawn_blocking(move || {
+    let executing: Vec<i64> = items.iter().filter_map(|e| e.run_id).collect();
+    let (runs, scheduled, mut in_progress) = tokio::task::spawn_blocking(move || {
         Ok::<_, cereyan_store::StoreError>((
             // The nine fields the view shows, not whole runs: up to 550 of these
             // on a page polled every five seconds, and `RUN_COLUMNS` would run a
@@ -181,10 +185,18 @@ pub async fn get_queue(State(state): State<Arc<AppState>>) -> ApiResult<Json<Que
             st.store.queue_runs(&ids)?,
             // Runs for later wait on the timer, not in the queue, until they are nearly due.
             st.store.scheduled_queue_runs(now, until, JOINING_LIMIT)?,
+            // What each busy processor's run is doing now, in one read.
+            st.store.running_task_keys(&executing, RUNNING_TASKS)?,
         ))
     })
     .await
     .map_err(|e| ApiError::Internal(e.to_string()))??;
+    let mut items = items;
+    for engine in &mut items {
+        if let Some(keys) = engine.run_id.and_then(|id| in_progress.remove(&id)) {
+            engine.running_tasks = keys;
+        }
+    }
     let mut runs: HashMap<i64, cereyan_store::QueueRun> =
         runs.into_iter().map(|r| (r.id, r)).collect();
     let mut soon = soon;

@@ -302,6 +302,17 @@ impl ActiveIndex {
             .cloned()
     }
 
+    /// The ids of every active run, without copying the runs.
+    pub fn active_ids(&self) -> std::collections::HashSet<i64> {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
+            .keys()
+            .copied()
+            .collect()
+    }
+
     pub fn active_runs(&self) -> Vec<ActiveRun> {
         self.inner
             .read()

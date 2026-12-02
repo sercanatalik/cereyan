@@ -147,6 +147,7 @@ def test_import_failure_fails_runs_and_marks_flow(server, tmp_path):
     done = server.wait_run(run["id"], timeout=10)
     assert done["state"]["type"] == "Failed"
     assert "SyntaxError" in done["state"]["details"]["traceback"]
+    assert "SyntaxError" in done["state"]["message"]
     assert time.time() - t0 < 5.5
     # The runs are failed before the flow's error is written, so wait for the error.
     deadline = time.time() + 5

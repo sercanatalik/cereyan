@@ -96,12 +96,47 @@ def test_a_module_that_does_not_import_fails_only_its_runs(isolated_home, tmp_pa
         srv.stop()
 
 
+def test_the_default_scope_is_the_project(isolated_home, tmp_path):
+    d = tmp_path / "default"
+    d.mkdir()
+    names = [f"d{i}" for i in range(9)]
+    write(d, names)
+    srv = start(isolated_home, d)
+    try:
+        runs = run_each_in_turn(srv, names)
+        assert [r["state"]["type"] for r in runs] == ["Completed"] * 9
+        engines = local_engines(srv)
+        assert len(engines) == 1 and engines[0]["module"] == "*", engines
+        entries = srv.client._request("GET", "/api/settings/environment")["configuration"]
+        [scope] = [e for e in entries if e["table"] == "server" and e["key"] == "engine_scope"]
+        assert scope["value"] == "project" and scope["source"] == "default", scope
+    finally:
+        srv.stop()
+
+
+def test_module_scope_from_cereyan_toml(isolated_home, tmp_path):
+    d = tmp_path / "toml"
+    d.mkdir()
+    names = [f"t{i}" for i in range(3)]
+    write(d, names)
+    (d / "cereyan.toml").write_text('[server]\nengine_scope = "module"\n')
+    srv = start(isolated_home, d)
+    try:
+        run_each_in_turn(srv, names)
+        assert sorted(e["module"] for e in local_engines(srv)) == names
+        entries = srv.client._request("GET", "/api/settings/environment")["configuration"]
+        [scope] = [e for e in entries if e["table"] == "server" and e["key"] == "engine_scope"]
+        assert scope["value"] == "module" and scope["source"] == "toml", scope
+    finally:
+        srv.stop()
+
+
 def test_module_scope_keeps_an_engine_per_module(isolated_home, tmp_path):
     d = tmp_path / "plain"
     d.mkdir()
     names = [f"n{i}" for i in range(3)]
     write(d, names)
-    srv = start(isolated_home, d)
+    srv = start(isolated_home, d, "--engine-scope", "module")
     try:
         runs = run_each_in_turn(srv, names)
         assert [r["state"]["type"] for r in runs] == ["Completed"] * 3

@@ -487,6 +487,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/flows/names": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Every flow by name alone: what the sidebar, the scope picker and the
+         *     command palette list. The full list carries each flow's options, schema,
+         *     schedules, health and recent runs, and reads forty runs a flow to build them.
+         */
+        get: operations["flow_names"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/health": {
         parameters: {
             query?: never;
@@ -1009,6 +1030,22 @@ export interface paths {
             cookie?: never;
         };
         get: operations["compare_runs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/runs/summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["run_summary"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1988,6 +2025,12 @@ export interface components {
             /** Format: int64 */
             run_id?: number | null;
             /**
+             * @description The task runs of its run that are running now, by key, a few at most.
+             *     Filled by `GET /api/queue`, so a page need not read every task run of
+             *     every executing run to name the ones in progress.
+             */
+            running_tasks?: string[];
+            /**
              * Format: int64
              * @description Seconds in the current run, or since the engine started when it has none.
              */
@@ -2076,6 +2119,13 @@ export interface components {
             engine_id: string;
             isolated?: boolean;
             module: string;
+            /**
+             * @description Set by an engine that serves a whole project and keeps running: the
+             *     module's flows are marked with the error, and nothing else happens. The
+             *     engine fails the one run it was given itself; other modules' runs are
+             *     untouched, and the engine is not retired.
+             */
+            module_only?: boolean;
             /** Format: int32 */
             nice?: number;
             source_dir: string;
@@ -2122,6 +2172,15 @@ export interface components {
             reasons: string[];
             /** @description `PASS`, `WARN`, or `FAIL`. */
             status: string;
+        };
+        /** @description A flow as a list names it. See [`Store::flow_name_list`]. */
+        FlowName: {
+            /** @description The group the flow declared, else its project. */
+            group: string;
+            /** Format: int64 */
+            id: number;
+            name: string;
+            project: string;
         };
         /** @description Flow-level options declared in Python and stored as JSON on the flow row. */
         FlowOptions: {
@@ -2408,8 +2467,17 @@ export interface components {
         };
         LogsPage: {
             items: components["schemas"]["Log"][];
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description The id to continue from: `after` for a log read oldest first, `before`
+             *     for one read newest first. Absent on the last page.
+             */
             next_cursor?: number | null;
+            /**
+             * Format: int64
+             * @description How many lines match in all, on a page asked for from an end of the log.
+             */
+            total?: number | null;
         };
         MessageBody: {
             /** @description The message payload: any JSON value. */
@@ -3010,6 +3078,45 @@ export interface components {
             items: components["schemas"]["Run"][];
             /** Format: int64 */
             next_cursor?: number | null;
+        };
+        /**
+         * @description What a dashboard shows of the runs in a range, counted over every run in
+         *     it and sent as a few small lists.
+         */
+        RunSummary: {
+            /** @description Runs that are waiting for input, failed, crashed or late, in that order, newest first within each. */
+            attention: components["schemas"]["Run"][];
+            /** @description The newest completed runs. */
+            completed: components["schemas"]["Run"][];
+            /** @description Runs in the range by state type. */
+            counts: Record<string, never>;
+            /** Format: int64 */
+            end: number;
+            histogram: components["schemas"]["RunSummaryBin"][];
+            /**
+             * Format: int64
+             * @description Runs in the range that are marked Late.
+             */
+            late: number;
+            /** @description Runs executing now. */
+            running: components["schemas"]["Run"][];
+            /** Format: int64 */
+            start: number;
+            /**
+             * Format: int64
+             * @description Runs in the range.
+             */
+            total: number;
+        };
+        /** @description One bar of the summary's histogram. */
+        RunSummaryBin: {
+            /** @description Runs that began in the bin, by state type. */
+            counts: Record<string, never>;
+            /**
+             * Format: int64
+             * @description Where the bin begins (microseconds UTC).
+             */
+            from: number;
         };
         Runtime: {
             /** @description The served directory's `cereyan.toml`, when it has one. */
@@ -4778,6 +4885,25 @@ export interface operations {
             };
         };
     };
+    flow_names: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FlowName"][];
+                };
+            };
+        };
+    };
     health: {
         parameters: {
             query?: never;
@@ -5610,9 +5736,19 @@ export interface operations {
             query?: {
                 /** @description Return rows with id greater than this (keyset cursor). */
                 after?: number | null;
+                /**
+                 * @description Return rows with id less than this: the cursor of a log read with
+                 *     `order=desc`.
+                 */
+                before?: number | null;
                 /** @description Minimum level: a Python numeric level or DEBUG, INFO, WARNING, ERROR, CRITICAL. */
                 level?: string | null;
                 limit?: number | null;
+                /**
+                 * @description `desc` reads the log from its end, newest line first; `asc`, the
+                 *     default, from its start.
+                 */
+                order?: string | null;
                 search?: string | null;
             };
             header?: never;
@@ -5975,6 +6111,40 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    run_summary: {
+        parameters: {
+            query?: {
+                /** @description Equal parts of the range the histogram counts in; 24 when absent, at most 240. */
+                bins?: number | null;
+                /** @description The end of the range the histogram covers; now when absent. */
+                end?: number | null;
+                /** @description The resolved group: the one the flow declared, else its project. */
+                group?: string | null;
+                project?: string | null;
+                /**
+                 * @description Runs that began at or after this time (microseconds UTC). Without it the
+                 *     summary covers every run, and its range starts at the earliest.
+                 */
+                start_after?: number | null;
+                /** @description Tags a run must carry, separated by commas. */
+                tags?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunSummary"];
+                };
             };
         };
     };
@@ -6473,9 +6643,19 @@ export interface operations {
             query?: {
                 /** @description Return rows with id greater than this (keyset cursor). */
                 after?: number | null;
+                /**
+                 * @description Return rows with id less than this: the cursor of a log read with
+                 *     `order=desc`.
+                 */
+                before?: number | null;
                 /** @description Minimum level: a Python numeric level or DEBUG, INFO, WARNING, ERROR, CRITICAL. */
                 level?: string | null;
                 limit?: number | null;
+                /**
+                 * @description `desc` reads the log from its end, newest line first; `asc`, the
+                 *     default, from its start.
+                 */
+                order?: string | null;
                 search?: string | null;
             };
             header?: never;

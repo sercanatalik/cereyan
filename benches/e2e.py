@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -47,17 +48,51 @@ TARGETS_MS = {
     "churn_spawns_per_run": 1.5,
     "churn_64_runs_ms": 10_000.0,
     # Footprint of a project of many small modules: engines kept once each of
-    # nine modules has run, the median memory of one idle engine, and the time
-    # a module with no engine waits for its first run to start. Baseline only:
-    # no target until a change sets out to move them.
+    # nine modules has run, and the time a module waits for its first run to
+    # start. An engine serves the whole project by default, so one engine
+    # stays and only the first run starts a process. Baseline only.
     "footprint_engines_9_modules": None,
-    "engine_rss_mb": None,
     "engine_cold_start_ms": None,
-    # The same nine modules with engine_scope = "project": one engine serves them.
-    "footprint_engines_9_modules_project": None,
-    "engine_cold_start_ms_project": None,
+    # The same nine modules with engine_scope = "module": an engine each. The
+    # median memory of one idle engine is read here, where there are nine.
+    "footprint_engines_9_modules_module": None,
+    "engine_cold_start_ms_module": None,
+    "engine_rss_mb": None,
+    # What the targets above do not cover; each has a baseline and waits for a
+    # change that sets out to move it (docs/design/performance.md).
+    # A flow run as a plain script, per task, at two sizes: the cost grows with
+    # the number of tasks in the run.
+    "offline_task_cost_500_us": None,
+    "offline_task_cost_5000_us": None,
+    # task_run_cost_us without the per-task checkpoint, and with two rules defined.
+    "task_run_cost_nockpt_us": None,
+    "task_run_cost_rules_us": None,
+    # A scheduled run on a module with no engine, and the worst of 50 schedules
+    # due at one instant.
+    "schedule_cold_drift_ms": None,
+    "schedule_fanout_drift_ms": None,
+    # Server start on a history with task runs, logs and events, held to the
+    # server-start target.
+    "server_start_history_ms": 200.0,
+    # The server's memory once its stream has carried more than 65,536 events.
+    "server_rss_mb": None,
+    # Bytes on the wire, with compression offered, for what the UI reads.
+    "ui_first_load_kb": None,
+    "flows_payload_kb": None,
+    "dashboard_poll_kb": None,
+    "log_view_20k_kb": None,
+    # What a page reads instead of those: a summary of the runs in a range in
+    # place of the 500 newest, and the last 200 lines of a log in place of all.
+    "run_summary_kb": None,
+    "log_tail_kb": None,
 }
-UNITS = {"footprint_engines_9_modules": "", "footprint_engines_9_modules_project": "", "engine_rss_mb": " MB"}
+UNITS = {
+    "footprint_engines_9_modules": "", "footprint_engines_9_modules_module": "", "engine_rss_mb": " MB",
+    "server_rss_mb": " MB", "ui_first_load_kb": " KB", "flows_payload_kb": " KB", "dashboard_poll_kb": " KB",
+    "log_view_20k_kb": " KB", "run_summary_kb": " KB", "log_tail_kb": " KB",
+}
+# Ceilings that are reported and do not fail the run until a change meets them.
+REPORT_ONLY: set[str] = set()
 FLOORS = {"task_transitions_per_s": 20_000.0, "log_lines_per_s": 100_000.0}
 
 PIPELINE = '''
@@ -76,6 +111,11 @@ def warm():
 
 @app.flow
 def many_tasks(n: int = 2000):
+    for i in range(n):
+        noop(i)
+
+@app.flow(checkpoint=False)
+def many_tasks_nockpt(n: int = 2000):
     for i in range(n):
         noop(i)
 
@@ -168,6 +208,9 @@ def bench(quick: bool) -> dict:
     os.makedirs(proj)
     with open(os.path.join(proj, "pipeline.py"), "w") as fh:
         fh.write(PIPELINE)
+    # A module of its own that nothing runs until its schedule fires.
+    with open(os.path.join(proj, "cold.py"), "w") as fh:
+        fh.write(CHURN_MODULE.format(project="bench-cold", name="cold"))
     n_hist = 100_000 if quick else 1_000_000
     t0 = time.perf_counter()
     seed_runs(home, n_hist)
@@ -200,6 +243,9 @@ def bench(quick: bool) -> dict:
         # The same run in the unit the workload is counted in: orchestration
         # cost for one short task run, Python task body included.
         results["task_run_cost_us"] = (done["end_time"] - done["start_time"]) / n_tasks
+        r = api(url, f"/api/flows/{flows['many_tasks_nockpt']['id']}/runs", {"parameters": {"n": n_tasks}})
+        done = wait_run(url, r["id"])
+        results["task_run_cost_nockpt_us"] = (done["end_time"] - done["start_time"]) / n_tasks
         # Logs.
         n_logs = 100_000
         r = api(url, f"/api/flows/{flows['many_logs']['id']}/runs", {"parameters": {"n": n_logs}})
@@ -235,6 +281,238 @@ def bench(quick: bool) -> dict:
         done = wait_run(url, run_id)
         results["schedule_drift_ms"] = (done["start_time"] - target) / 1000
         api(url, f"/api/schedules/{sched['id']}", None, "DELETE")
+        # The same for a module that has never run, so no engine has imported it.
+        anchor = int(time.time() * 1_000_000) + 3_000_000
+        sched = api(url, f"/api/flows/{flows['cold']['id']}/schedules", {"kind": "interval", "interval": 600, "anchor": anchor - 600 * 1_000_000, "timezone": "UTC"})
+        upcoming = api(url, f"/api/flows/{flows['cold']['id']}/upcoming")
+        target = min(u["scheduled_time"] for u in upcoming)
+        run_id = next(u["id"] for u in upcoming if u["scheduled_time"] == target)
+        done = wait_run(url, run_id)
+        results["schedule_cold_drift_ms"] = (done["start_time"] - target) / 1000
+        api(url, f"/api/schedules/{sched['id']}", None, "DELETE")
+        # Server memory with the stream's ring full: one wide run carries about
+        # three events per task.
+        r = api(url, f"/api/flows/{flows['many_tasks_nockpt']['id']}/runs", {"parameters": {"n": 25_000}})
+        done = wait_run(url, r["id"])
+        assert done["state"]["type"] == "Completed", f"wide run ended {done['state']['type']}"
+        seq = stream_latest(url)
+        assert seq > 65_536, f"the stream carried only {seq} events"
+        memory = engine_memory_mb(srv.proc.pid)
+        if memory is not None:
+            results["server_rss_mb"] = memory
+    finally:
+        srv.stop()
+    return results
+
+
+def stream_latest(url) -> int:
+    """The sequence number of the last event the server's stream carried."""
+    with urllib.request.urlopen(url + "/api/stream", timeout=30) as r:
+        while True:
+            line = r.readline().decode()
+            if not line:
+                raise RuntimeError("the stream closed before its hello")
+            if line.startswith("data:") and "latest" in line:
+                return int(json.loads(line[5:])["latest"])
+
+
+OFFLINE = '''
+import sys, time
+from cereyan import flow, task
+
+@task
+def noop(i: int = 0):
+    return i
+
+@flow
+def loop(n: int):
+    for i in range(n):
+        noop(i)
+
+loop(1)  # opens the store and imports what a first run needs
+n = int(sys.argv[1])
+t0 = time.perf_counter()
+loop(n)
+print((time.perf_counter() - t0) * 1e6 / n)
+'''
+
+
+def bench_offline() -> dict:
+    """A flow called from a plain script, with no server: microseconds per task
+    at 500 and at 5,000 tasks in one run."""
+    results = {}
+    for n in (500, 5000):
+        home = tempfile.mkdtemp(prefix="cereyan-offline-")
+        script = os.path.join(home, "script.py")
+        with open(script, "w") as fh:
+            fh.write(OFFLINE)
+        env = dict(os.environ, CEREYAN_HOME=os.path.join(home, "home"))
+        out = subprocess.run([sys.executable, script, str(n)], env=env, capture_output=True, text=True, check=True).stdout
+        results[f"offline_task_cost_{n}_us"] = float(out.strip().splitlines()[-1])
+    return results
+
+
+def bench_rules() -> dict:
+    """many_tasks on a server with two rules defined: one on a failed run and
+    one on every event, held back by a condition. Neither fires."""
+    home = tempfile.mkdtemp(prefix="cereyan-rules-")
+    proj = os.path.join(home, "proj")
+    os.makedirs(proj)
+    with open(os.path.join(proj, "pipeline.py"), "w") as fh:
+        fh.write(PIPELINE)
+    srv = Server(home, proj)
+    try:
+        url = srv.url
+        # Port 9 is discard: nothing listens, and nothing is sent, since neither rule fires.
+        action = [{"kind": "webhook", "url": "http://127.0.0.1:9/"}]
+        api(url, "/api/rules", {"name": "on failure", "when": {"events": ["run.failed"]}, "do": action})
+        api(url, "/api/rules", {"name": "everything", "when": {}, "condition": "false", "do": action})
+        flows = {f["name"]: f for f in api(url, "/api/flows")}
+        wait_run(url, api(url, f"/api/flows/{flows['warm']['id']}/runs", {"parameters": {}})["id"])
+        n_tasks = 2000
+        r = api(url, f"/api/flows/{flows['many_tasks']['id']}/runs", {"parameters": {"n": n_tasks}})
+        done = wait_run(url, r["id"])
+        assert done["state"]["type"] == "Completed", f"rules: run ended {done['state']['type']}"
+        fired = sum(len(api(url, f"/api/rules/{rule['id']}/firings")) for rule in api(url, "/api/rules"))
+        assert fired == 0, f"rules: {fired} firings, expected none"
+    finally:
+        srv.stop()
+    return {"task_run_cost_rules_us": (done["end_time"] - done["start_time"]) / n_tasks}
+
+
+def bench_fanout() -> dict:
+    """Fifty schedules due at the same instant on four processors: the worst
+    wait between that instant and a run's start."""
+    home = tempfile.mkdtemp(prefix="cereyan-fanout-")
+    proj = os.path.join(home, "proj")
+    os.makedirs(proj)
+    with open(os.path.join(proj, "pipeline.py"), "w") as fh:
+        fh.write(PIPELINE)
+    srv = Server(home, proj, args=["--max-engines", "4"])
+    try:
+        url = srv.url
+        flow = {f["name"]: f for f in api(url, "/api/flows")}["warm"]
+        wait_run(url, api(url, f"/api/flows/{flow['id']}/runs", {"parameters": {}})["id"])
+        anchor = int(time.time() * 1_000_000) + 5_000_000
+        for _ in range(50):
+            api(url, f"/api/flows/{flow['id']}/schedules", {"kind": "interval", "interval": 600, "anchor": anchor - 600 * 1_000_000, "timezone": "UTC"})
+        assert time.time() * 1_000_000 < anchor - 1_000_000, "fan-out: creating the schedules took too long"
+        upcoming = api(url, f"/api/flows/{flow['id']}/upcoming?limit=500")
+        target = min(u["scheduled_time"] for u in upcoming)
+        ids = [u["id"] for u in upcoming if u["scheduled_time"] == target]
+        assert len(ids) == 50, f"fan-out: {len(ids)} runs due at the instant, expected 50"
+        runs = [wait_run(url, i) for i in ids]
+        assert all(r["state"]["type"] == "Completed" for r in runs), "fan-out runs did not complete"
+    finally:
+        srv.stop()
+    return {"schedule_fanout_drift_ms": max(r["start_time"] - target for r in runs) / 1000}
+
+
+def seed_history(home, n):
+    """Insert n completed runs with what a real history carries: 10 task runs
+    each with 3 state rows, 20 log lines and 4 events."""
+    seed_runs(home, n)
+    db = sqlite3.connect(os.path.join(home, "db.sqlite"))
+    db.execute("PRAGMA synchronous = OFF")
+    flow_id = db.execute("SELECT id FROM flow").fetchone()[0]
+    first = db.execute("SELECT MIN(id) FROM run").fetchone()[0]
+    now = int(time.time() * 1_000_000)
+    tasks = (
+        (uuid.uuid4().bytes, first + i, "noop", "noop", f"noop-{t}", "Completed", "Completed", now, now, now, now + 5, 5)
+        for i in range(n) for t in range(10)
+    )
+    db.executemany(
+        "INSERT INTO task_run (external_id, run_id, name, task_key, dynamic_key, state_type, state_name, state_timestamp, created_at, start_time, end_time, total_run_time) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        tasks,
+    )
+    # The store keeps this total with its own writes; rows inserted here need it too.
+    db.execute("INSERT INTO task_run_total (state_name, n) VALUES ('Completed', ?)", (n * 10,))
+    first_task = db.execute("SELECT MIN(id) FROM task_run").fetchone()[0]
+    states = (
+        (first_task + i, kind, kind, now)
+        for i in range(n * 10) for kind in ("Pending", "Running", "Completed")
+    )
+    db.executemany("INSERT INTO task_run_state (task_run_id, type, name, timestamp) VALUES (?,?,?,?)", states)
+    logs = ((first + i, 20, "cereyan", now, f"line {line} of an ordinary length, as a flow would log it") for i in range(n) for line in range(20))
+    db.executemany("INSERT INTO log (run_id, level, logger, timestamp, message) VALUES (?,?,?,?,?)", logs)
+    events = (
+        (uuid.uuid4().bytes, kind, now, first + i, flow_id, "run", str(first + i))
+        for i in range(n) for kind in ("run.scheduled", "run.pending", "run.running", "run.completed")
+    )
+    db.executemany(
+        "INSERT INTO event (external_id, kind, timestamp, run_id, flow_id, resource_kind, resource_id) VALUES (?,?,?,?,?,?,?)",
+        events,
+    )
+    db.commit()
+    counts = {t: db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in ("run", "task_run", "task_run_state", "log", "event")}
+    db.close()
+    assert counts == {"run": n, "task_run": n * 10, "task_run_state": n * 30, "log": n * 20, "event": n * 4}, counts
+
+
+def wire_bytes(url, path) -> int:
+    """Bytes of a response body as sent, with compression offered."""
+    req = urllib.request.Request(url + path, headers={"accept-encoding": "br, gzip"})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        return len(r.read())
+
+
+def bench_history(quick: bool) -> dict:
+    """Server start on a history that has task runs, logs and events, and the
+    size of what the UI reads from it."""
+    import re
+
+    results = {}
+    home = tempfile.mkdtemp(prefix="cereyan-history-")
+    proj = os.path.join(home, "proj")
+    os.makedirs(proj)
+    with open(os.path.join(proj, "pipeline.py"), "w") as fh:
+        fh.write(PIPELINE)
+    n = 10_000 if quick else 100_000
+    t0 = time.perf_counter()
+    seed_history(home, n)
+    print(f"seeded a history of {n} runs in {time.perf_counter() - t0:.1f}s", file=sys.stderr)
+    srv = Server(home, proj)
+    try:
+        url = srv.url
+        t0 = time.perf_counter()
+        subprocess.run([sys.executable, "-c", "import cereyan"], check=True)
+        interp_ms = (time.perf_counter() - t0) * 1000
+        results["server_start_history_ms"] = max(0.0, srv.started_ms - interp_ms)
+        # First load: the page and every script and stylesheet it names.
+        with urllib.request.urlopen(url + "/", timeout=30) as r:
+            page = r.read().decode(errors="replace")
+        assets = sorted(set(re.findall(r'(?:src|href)="([^"]+\.(?:js|css))"', page)))
+        if assets:
+            total = wire_bytes(url, "/") + sum(wire_bytes(url, urllib.parse.urlsplit(urllib.parse.urljoin(url + "/", a)).path) for a in assets)
+            results["ui_first_load_kb"] = total / 1024
+        results["flows_payload_kb"] = wire_bytes(url, "/api/flows") / 1024
+        # The dashboard's poll: the 500 newest runs.
+        assert len(api(url, "/api/runs?limit=500")["items"]) == 500
+        results["dashboard_poll_kb"] = wire_bytes(url, "/api/runs?limit=500") / 1024
+        # Reading 20,000 log lines of one run, a page of 1,000 at a time, as the log view does.
+        flows = {f["name"]: f for f in api(url, "/api/flows")}
+        r = api(url, f"/api/flows/{flows['many_logs']['id']}/runs", {"parameters": {"n": 20_000}})
+        done = wait_run(url, r["id"])
+        assert done["state"]["type"] == "Completed"
+        total, after, lines = 0, 0, 0
+        while True:
+            path = f"/api/runs/{r['id']}/logs?limit=1000&after={after}"
+            total += wire_bytes(url, path)
+            page_ = api(url, path)
+            lines += len(page_["items"])
+            if not page_.get("next_cursor"):
+                break
+            after = page_["next_cursor"]
+        assert lines >= 20_000, f"log view read {lines} lines"
+        results["log_view_20k_kb"] = total / 1024
+        tail = api(url, f"/api/runs/{r['id']}/logs?order=desc&limit=200")
+        assert len(tail["items"]) == 200 and tail["total"] >= 20_000, tail.get("total")
+        results["log_tail_kb"] = wire_bytes(url, f"/api/runs/{r['id']}/logs?order=desc&limit=200") / 1024
+        # The dashboard's numbers for the last day, over every run in it.
+        since = int(time.time() * 1_000_000) - 86_400_000_000
+        summary = api(url, f"/api/runs/summary?start_after={since}")
+        assert summary["total"] >= n, f"summary counted {summary['total']} of {n} runs"
+        results["run_summary_kb"] = wire_bytes(url, f"/api/runs/summary?start_after={since}") / 1024
     finally:
         srv.stop()
     return results
@@ -261,7 +539,8 @@ def bench_churn() -> dict:
     for i, name in enumerate(names):
         with open(os.path.join(proj, f"{name}.py"), "w") as fh:
             fh.write(CHURN_MODULE.format(project=f"p{i}", name=name))
-    srv = Server(home, proj, args=["--max-engines", "4"])
+    # Module scope, where modules compete for engines: that is what this guards.
+    srv = Server(home, proj, args=["--max-engines", "4", "--engine-scope", "module"])
     try:
         url = srv.url
         flows = {f["name"]: f for f in api(url, "/api/flows")}
@@ -305,10 +584,10 @@ def engine_memory_mb(pid: int) -> float | None:
         return None
 
 
-def bench_footprint(scope: str = "module") -> dict:
+def bench_footprint(scope: str = "project") -> dict:
     """Nine modules on four processors, each run once in turn: the engines the
     server then keeps, their memory, and the cold start of each module's first run.
-    In project scope the keys carry a ``_project`` suffix and memory is not read."""
+    In module scope the keys carry a ``_module`` suffix, and memory is read there."""
     home = tempfile.mkdtemp(prefix="cereyan-footprint-")
     proj = os.path.join(home, "lane")
     os.makedirs(proj)
@@ -339,12 +618,12 @@ def bench_footprint(scope: str = "module") -> dict:
     if scope == "project":
         # Only the first run starts an engine; the rest import a module into it.
         return {
-            "footprint_engines_9_modules_project": float(len(engines)),
-            "engine_cold_start_ms_project": sorted(cold)[len(cold) // 2],
+            "footprint_engines_9_modules": float(len(engines)),
+            "engine_cold_start_ms": sorted(cold)[len(cold) // 2],
         }
     results = {
-        "footprint_engines_9_modules": float(len(engines)),
-        "engine_cold_start_ms": sorted(cold)[len(cold) // 2],
+        "footprint_engines_9_modules_module": float(len(engines)),
+        "engine_cold_start_ms_module": sorted(cold)[len(cold) // 2],
     }
     if memory:
         results["engine_rss_mb"] = sorted(memory)[len(memory) // 2]
@@ -366,7 +645,11 @@ def main() -> int:
     results = bench(args.quick)
     results.update(bench_churn())
     results.update(bench_footprint())
-    results.update(bench_footprint("project"))
+    results.update(bench_footprint("module"))
+    results.update(bench_offline())
+    results.update(bench_rules())
+    results.update(bench_fanout())
+    results.update(bench_history(args.quick))
     baseline = json.load(open(BASELINE)) if os.path.exists(BASELINE) else {}
     if not baseline and not args.update_baseline:
         print(f"no baseline for {PLATFORM} ({BASELINE}); checking targets only", file=sys.stderr)
@@ -378,7 +661,7 @@ def main() -> int:
         ceiling = FLOORS.get(name) or TARGETS_MS.get(name)
         status = "ok"
         if ceiling is not None and ((higher_better and value < ceiling) or (not higher_better and value > ceiling)):
-            status = "misses target" if args.no_ceilings else "MISSES TARGET"
+            status = "misses target" if args.no_ceilings or name in REPORT_ONLY else "MISSES TARGET"
         if base is not None:
             regressed = (value < base * 0.8) if higher_better else (value > base * 1.2)
             if regressed:

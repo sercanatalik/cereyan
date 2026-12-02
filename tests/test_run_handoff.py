@@ -38,7 +38,8 @@ def lane(isolated_home, tmp_path):
     d = tmp_path / "lane"
     d.mkdir()
     (d / "lane.py").write_text(LANE)
-    srv = ServerProcess(str(isolated_home), str(d), max_engines=1)
+    # The stand-in engine asks for work by module, as a module-scoped engine does.
+    srv = ServerProcess(str(isolated_home), str(d), max_engines=1, extra=["--engine-scope", "module"])
     try:
         yield srv
     finally:

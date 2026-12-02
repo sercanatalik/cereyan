@@ -255,22 +255,19 @@ pub fn flow_health(
 pub fn sweep(state: &Arc<AppState>) -> usize {
     let now = now_micros();
     let mut recorded = 0;
-    // One snapshot of the active set, projected twice. The previous code cloned
-    // the whole set separately for the running runs and for the alive ids.
-    let all = state.index.active_runs();
+    // Ids for the bookkeeping and only the Running runs in full: with a long
+    // line of Scheduled runs, copying every active run every five seconds to
+    // keep the few that are Running was most of this pass.
     {
         // Forget runs that are no longer active so the set stays small.
-        let alive: HashSet<i64> = all.iter().map(|r| r.id).collect();
+        let alive: HashSet<i64> = state.index.active_ids();
         let mut guard = state
             .overdue_reported
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         guard.retain(|id| alive.contains(id));
     }
-    let running: Vec<crate::index::ActiveRun> = all
-        .into_iter()
-        .filter(|r| r.state.state_type == StateType::Running)
-        .collect();
+    let running: Vec<crate::index::ActiveRun> = state.index.active_runs_in(&[StateType::Running]);
     if running.is_empty() {
         return 0;
     }

@@ -123,10 +123,12 @@ async fn server_info(State(state): State<Arc<AppState>>) -> Json<ServerInfo> {
         health,
         server_info,
         flows::list_flows,
+        flows::flow_names,
         flows::get_flow,
         flows::delete_flow,
         flows::create_run_for_flow,
         runs::list_runs,
+        runs::run_summary,
         runs::create_run,
         runs::get_run,
         runs::delete_run,
@@ -274,6 +276,9 @@ async fn server_info(State(state): State<Arc<AppState>>) -> Json<ServerInfo> {
         cereyan_store::LogsPage,
         flows::FlowSummary,
         runs::CreateRunBody,
+        cereyan_store::FlowName,
+        runs::RunSummary,
+        runs::RunSummaryBin,
         runs::CreateRunForFlowBody,
         runs::TransitionBody,
         runs::TransitionRejected,
@@ -406,12 +411,14 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/workers/{id}/leave", post(workers::leave))
         .route("/api/openapi.json", get(openapi))
         .route("/api/flows", get(flows::list_flows))
+        .route("/api/flows/names", get(flows::flow_names))
         .route(
             "/api/flows/{id}",
             get(flows::get_flow).delete(flows::delete_flow),
         )
         .route("/api/flows/{id}/runs", post(flows::create_run_for_flow))
         .route("/api/runs", get(runs::list_runs).post(runs::create_run))
+        .route("/api/runs/summary", get(runs::run_summary))
         .route(
             "/api/runs/{id}",
             get(runs::get_run).delete(runs::delete_run),
@@ -592,6 +599,13 @@ pub fn router(state: Arc<AppState>) -> Router {
             guard,
             crate::guard::check,
         ))
+        // Brotli or gzip, as the client accepts, for JSON and for the UI's
+        // files: over a network the UI's scripts are a megabyte uncompressed
+        // and a page of runs a third of one. The layer's own rules leave the
+        // event streams and bodies too small to gain alone, and a client that
+        // sends no `Accept-Encoding`, as engines and workers do, gets the body
+        // as it is.
+        .layer(tower_http::compression::CompressionLayer::new())
         .with_state(state)
 }
 
@@ -603,8 +617,10 @@ mod health_tests {
     fn state(dir: &TempDir) -> Arc<AppState> {
         let home = dir.path().join("home");
         let store = Arc::new(cereyan_store::Store::open(&home).unwrap());
-        let config: crate::ServeConfig =
-            serde_json::from_value(serde_json::json!({"home": home.to_string_lossy()})).unwrap();
+        let config: crate::ServeConfig = serde_json::from_value(
+            serde_json::json!({"home": home.to_string_lossy(), "engine_scope": "module"}),
+        )
+        .unwrap();
         let (_tx, rx) = tokio::sync::watch::channel(false);
         Arc::new(
             AppState::new(

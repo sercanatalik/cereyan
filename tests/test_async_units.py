@@ -49,7 +49,7 @@ def test_units_replay_on_a_later_pass(store):
     assert calls == ["model", "tool"]
     _, tasks = last_run(store)
     by = {(t["pass"], t["dynamic_key"]): t for t in tasks}
-    assert by[(0, "model-0")]["result_ref"].startswith("ckpt-")
+    assert by[(0, "model-0")]["result_ref"] == "inline"
     assert by[(1, "model-0")]["state"]["name"] == "Replayed"
     assert by[(1, "tool-0")]["state"]["name"] == "Replayed"
 

@@ -5,6 +5,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { ProjectProvider, useProject } from "@/lib/project";
 import { routeTree } from "@/routeTree.gen";
+import { summariseRuns } from "@/test-summary";
 import { FilterSelect } from "./filter-select";
 import { StateBadge } from "./state-badge";
 import { retryLine, TaskRail } from "./task-rail";
@@ -196,9 +197,19 @@ function mockFetch() {
     const p = url.pathname;
     if (p === "/api/counts")
       return json({ runs: { Running: 1, Paused: 1, Scheduled: 1 }, task_runs: {}, active: 1, flows: {} });
+    if (p === "/api/flows/names")
+      return json(
+        (flowsOverride ?? FLOWS).map((f: any) => ({
+          id: f.id,
+          project: f.project,
+          name: f.name,
+          group: f.group ?? f.project,
+        })),
+      );
     if (p === "/api/flows") return json(flowsOverride ?? FLOWS);
     if (p === "/api/settings")
       return json({ engine_saturation_risk: false, saturation_flows: [], served_dir: "~/pipelines" });
+    if (p === "/api/runs/summary") return json(summariseRuns(RUNS, url.searchParams, NOW));
     if (p === "/api/runs") {
       const project = url.searchParams.get("project");
       const st = url.searchParams.get("state_type");

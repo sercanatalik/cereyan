@@ -8,7 +8,7 @@ export default defineConfig({
   // Relative asset URLs: the server injects <base href> so they resolve under its base path.
   base: "./",
   plugins: [
-    tanstackRouter({ target: "react", autoCodeSplitting: false, routesDirectory: "./src/routes", generatedRouteTree: "./src/routeTree.gen.ts" }),
+    tanstackRouter({ target: "react", autoCodeSplitting: true, routesDirectory: "./src/routes", generatedRouteTree: "./src/routeTree.gen.ts" }),
     react(),
     tailwindcss(),
   ],

@@ -27,8 +27,6 @@ pub enum TimerEvent {
     ResumeFlow(i64),
     /// Persist the scheduler wake-up time.
     Persist,
-    /// A retry delay elapsed for a run (flow-level retry handled by engine; unused here).
-    Wake,
     /// An armed expectation of a proactive rule reached its deadline.
     Expectation(i64),
     /// A clock-armed proactive rule's cron tick.

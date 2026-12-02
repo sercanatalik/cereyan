@@ -11,6 +11,7 @@ import {
   CommandItem,
   CommandList,
 } from "@/components/ui/command";
+import { useFlowNames } from "@/lib/flow-names";
 import { NAV_GROUPS } from "@/lib/nav";
 
 function useDebounced<T>(value: T, ms: number): T {
@@ -36,11 +37,7 @@ export function CommandPalette({
   useEffect(() => {
     if (!open) setQuery("");
   }, [open]);
-  const flows = useQuery({
-    queryKey: ["flows"],
-    queryFn: async () => unwrap(await api.GET("/api/flows")),
-    enabled: open,
-  });
+  const flows = useFlowNames(open);
   const runs = useQuery({
     queryKey: ["runs", "palette", q],
     queryFn: async () => unwrap(await api.GET("/api/runs", { params: { query: { name: q, limit: 10 } } })),

@@ -1,15 +1,13 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { X } from "lucide-react";
 import { useEffect, useRef } from "react";
-import { api, type Log, type StateType, unwrap } from "@/api/client";
+import { api, type StateType, unwrap } from "@/api/client";
 import { StateDot } from "@/components/state-badge";
 import { buttonVariants } from "@/components/ui/button";
-import { useLiveEvent } from "@/lib/live";
+import { useLogLines } from "@/lib/log-lines";
 import { cn, formatDuration, formatStamp, levelName } from "@/lib/utils";
 
-/** Pages fetched at most, a thousand lines each, as the run page's Logs tab does. */
-const MAX_PAGES = 20;
 const TERMINAL = new Set<StateType>(["Completed", "Failed", "Cancelled", "Crashed"]);
 
 const LEVEL_TEXT: Record<string, string> = {
@@ -28,35 +26,6 @@ const clockWithSeconds = (micros: number) =>
   });
 
 /**
- * All of a run's log lines, cached under the run page's key for an unfiltered
- * Logs tab, so opening the run afterwards shows them at once.
- */
-function useRunLogLines(runId: number) {
-  const client = useQueryClient();
-  useLiveEvent("log.appended", (data) => {
-    if (data?.run_id === runId) client.invalidateQueries({ queryKey: ["logs", runId] });
-  });
-  return useQuery({
-    queryKey: ["logs", runId, null, "", ""],
-    queryFn: async () => {
-      const lines: Log[] = [];
-      let after = 0;
-      for (let page = 0; page < MAX_PAGES; page++) {
-        const { items, next_cursor } = unwrap(
-          await api.GET("/api/runs/{id}/logs", {
-            params: { path: { id: runId }, query: { after, limit: 1000, level: "", search: "" } as any },
-          }),
-        );
-        lines.push(...items);
-        if (!next_cursor) break;
-        after = next_cursor;
-      }
-      return lines;
-    },
-  });
-}
-
-/**
  * One run's logs inside the dashboard's Flows card: its state, name, flow and
  * timing, then its lines in a box that scrolls past 240 px. A live run's box
  * follows new lines.
@@ -66,8 +35,10 @@ export function LogPreview({ runId, onClose }: { runId: number; onClose: () => v
     queryKey: ["run", runId],
     queryFn: async () => unwrap(await api.GET("/api/runs/{id}", { params: { path: { id: runId } } })),
   });
-  const logs = useRunLogLines(runId);
-  const lines = logs.data ?? [];
+  // The newest lines, cached under the run page's key for an unfiltered Logs
+  // tab, so opening the run afterwards shows them at once.
+  const logs = useLogLines(runId, undefined);
+  const lines = logs.lines;
   const r = run.data;
   const live = !!r && !TERMINAL.has(r.state.type);
   const box = useRef<HTMLDivElement>(null);

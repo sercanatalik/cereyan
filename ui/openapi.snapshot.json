@@ -1442,6 +1442,13 @@
               "null"
             ]
           },
+          "running_tasks": {
+            "description": "The task runs of its run that are running now, by key, a few at most.\nFilled by `GET /api/queue`, so a page need not read every task run of\nevery executing run to name the ones in progress.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "since_secs": {
             "description": "Seconds in the current run, or since the engine started when it has none.",
             "format": "int64",
@@ -1752,6 +1759,10 @@
           "module": {
             "type": "string"
           },
+          "module_only": {
+            "description": "Set by an engine that serves a whole project and keeps running: the\nmodule's flows are marked with the error, and nothing else happens. The\nengine fails the one run it was given itself; other modules' runs are\nuntouched, and the engine is not retired.",
+            "type": "boolean"
+          },
           "nice": {
             "format": "int32",
             "minimum": 0,
@@ -1881,6 +1892,32 @@
         "required": [
           "status",
           "reasons"
+        ],
+        "type": "object"
+      },
+      "FlowName": {
+        "description": "A flow as a list names it. See [`Store::flow_name_list`].",
+        "properties": {
+          "group": {
+            "description": "The group the flow declared, else its project.",
+            "type": "string"
+          },
+          "id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "project": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "project",
+          "name",
+          "group"
         ],
         "type": "object"
       },
@@ -2616,6 +2653,15 @@
             "type": "array"
           },
           "next_cursor": {
+            "description": "The id to continue from: `after` for a log read oldest first, `before`\nfor one read newest first. Absent on the last page.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "How many lines match in all, on a page asked for from an end of the log.",
             "format": "int64",
             "type": [
               "integer",
@@ -4292,6 +4338,91 @@
           "run_id",
           "nodes",
           "edges"
+        ],
+        "type": "object"
+      },
+      "RunSummary": {
+        "description": "What a dashboard shows of the runs in a range, counted over every run in\nit and sent as a few small lists.",
+        "properties": {
+          "attention": {
+            "description": "Runs that are waiting for input, failed, crashed or late, in that order, newest first within each.",
+            "items": {
+              "$ref": "#/components/schemas/Run"
+            },
+            "type": "array"
+          },
+          "completed": {
+            "description": "The newest completed runs.",
+            "items": {
+              "$ref": "#/components/schemas/Run"
+            },
+            "type": "array"
+          },
+          "counts": {
+            "description": "Runs in the range by state type.",
+            "type": "object"
+          },
+          "end": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "histogram": {
+            "items": {
+              "$ref": "#/components/schemas/RunSummaryBin"
+            },
+            "type": "array"
+          },
+          "late": {
+            "description": "Runs in the range that are marked Late.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "running": {
+            "description": "Runs executing now.",
+            "items": {
+              "$ref": "#/components/schemas/Run"
+            },
+            "type": "array"
+          },
+          "start": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "total": {
+            "description": "Runs in the range.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "start",
+          "end",
+          "total",
+          "counts",
+          "late",
+          "histogram",
+          "attention",
+          "running",
+          "completed"
+        ],
+        "type": "object"
+      },
+      "RunSummaryBin": {
+        "description": "One bar of the summary's histogram.",
+        "properties": {
+          "counts": {
+            "description": "Runs that began in the bin, by state type.",
+            "type": "object"
+          },
+          "from": {
+            "description": "Where the bin begins (microseconds UTC).",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "from",
+          "counts"
         ],
         "type": "object"
       },
@@ -7556,6 +7687,30 @@
         ]
       }
     },
+    "/api/flows/names": {
+      "get": {
+        "operationId": "flow_names",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/FlowName"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": ""
+          }
+        },
+        "summary": "Every flow by name alone: what the sidebar, the scope picker and the\ncommand palette list. The full list carries each flow's options, schema,\nschedules, health and recent runs, and reads forty runs a flow to build them.",
+        "tags": [
+          "flows"
+        ]
+      }
+    },
     "/api/flows/{id}": {
       "delete": {
         "operationId": "delete_flow",
@@ -8886,6 +9041,102 @@
         ]
       }
     },
+    "/api/runs/summary": {
+      "get": {
+        "operationId": "run_summary",
+        "parameters": [
+          {
+            "description": "Runs that began at or after this time (microseconds UTC). Without it the\nsummary covers every run, and its range starts at the earliest.",
+            "in": "query",
+            "name": "start_after",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "The end of the range the histogram covers; now when absent.",
+            "in": "query",
+            "name": "end",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Equal parts of the range the histogram counts in; 24 when absent, at most 240.",
+            "in": "query",
+            "name": "bins",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "project",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "The resolved group: the one the flow declared, else its project.",
+            "in": "query",
+            "name": "group",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Tags a run must carry, separated by commas.",
+            "in": "query",
+            "name": "tags",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunSummary"
+                }
+              }
+            },
+            "description": ""
+          }
+        },
+        "tags": [
+          "runs"
+        ]
+      }
+    },
     "/api/runs/{id}": {
       "delete": {
         "operationId": "delete_run",
@@ -9269,6 +9520,31 @@
             "required": false,
             "schema": {
               "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "`desc` reads the log from its end, newest line first; `asc`, the\ndefault, from its start.",
+            "in": "query",
+            "name": "order",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Return rows with id less than this: the cursor of a log read with\n`order=desc`.",
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "format": "int64",
               "type": [
                 "integer",
                 "null"
@@ -10464,6 +10740,31 @@
             "required": false,
             "schema": {
               "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "`desc` reads the log from its end, newest line first; `asc`, the\ndefault, from its start.",
+            "in": "query",
+            "name": "order",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "Return rows with id less than this: the cursor of a log read with\n`order=desc`.",
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "format": "int64",
               "type": [
                 "integer",
                 "null"

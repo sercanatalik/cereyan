@@ -15,6 +15,15 @@ use pyo3::prelude::*;
 use serde_json::{json, Value};
 
 const FLUSH_INTERVAL: Duration = Duration::from_millis(100);
+/// Buffered events of one run above which the reporter is woken at once
+/// instead of at its next interval, so a run that makes task runs faster than
+/// the interval reports in steady batches and holds little unsent.
+const FLUSH_EVENTS: usize = 2_000;
+/// Buffered events of one run above which the thread that is making them
+/// sends a batch itself before going on. A run can make task runs faster than
+/// the reporter sends them; without this the backlog, and the engine's memory,
+/// grow with the run.
+const HIGH_WATER: usize = 10_000;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_RETRY: Duration = Duration::from_secs(600);
 /// An idle engine (no run in progress) stops waiting for a server sooner.
@@ -90,6 +99,8 @@ struct Inner {
     leases: Mutex<HashMap<i64, i64>>,
     stop: AtomicBool,
     last_failure_log: Mutex<Option<Instant>>,
+    /// Set and signalled to wake the reporter before its interval is up.
+    wake: (Mutex<bool>, std::sync::Condvar),
 }
 
 /// Root certificates from `SSL_CERT_FILE` and `SSL_CERT_DIR` when either is set
@@ -147,6 +158,23 @@ fn is_stale_lease(status: u16, value: &Value) -> bool {
 }
 
 impl Inner {
+    /// Wait out the reporter's interval, or less when it is woken.
+    fn rest(&self, interval: Duration) {
+        let (lock, signal) = &self.wake;
+        let woken = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let (mut woken, _) = signal
+            .wait_timeout_while(woken, interval, |woken| !*woken)
+            .unwrap_or_else(|p| p.into_inner());
+        *woken = false;
+    }
+
+    /// Wake the reporter now.
+    fn wake(&self) {
+        let (lock, signal) = &self.wake;
+        *lock.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        signal.notify_one();
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}{}", self.base.trim_end_matches('/'), path)
     }
@@ -348,7 +376,7 @@ impl Inner {
 fn flusher(inner: Arc<Inner>) {
     let mut backoff = Duration::from_millis(0);
     while !inner.stop.load(Ordering::SeqCst) {
-        std::thread::sleep(FLUSH_INTERVAL + backoff);
+        inner.rest(FLUSH_INTERVAL + backoff);
         let run_ids: Vec<i64> = inner
             .runs
             .lock()
@@ -393,7 +421,7 @@ fn flusher(inner: Arc<Inner>) {
     }
 }
 
-fn parse_state(
+pub(crate) fn parse_state(
     state_type: &str,
     name: Option<&str>,
     message: Option<String>,
@@ -445,6 +473,7 @@ impl Client {
             leases: Mutex::new(HashMap::new()),
             stop: AtomicBool::new(false),
             last_failure_log: Mutex::new(None),
+            wake: (Mutex::new(false), std::sync::Condvar::new()),
         });
         let thread_inner = inner.clone();
         let handle = std::thread::Builder::new()
@@ -627,12 +656,18 @@ impl Client {
             pass: pass_,
             once,
         });
+        let wake = buf.pending.len().is_multiple_of(FLUSH_EVENTS);
+        drop(runs);
+        if wake {
+            self.inner.wake();
+        }
         Ok(())
     }
 
     #[pyo3(signature = (run_id, external_id, state_type, name=None, message=None, details=None, force=false))]
     fn task_run_transition(
         &self,
+        py: Python<'_>,
         run_id: i64,
         external_id: &str,
         state_type: &str,
@@ -654,6 +689,18 @@ impl Client {
             state,
             force,
         });
+        let backlog = buf.pending.len();
+        drop(runs);
+        if backlog >= HIGH_WATER {
+            // Send one batch from here. A failure is the reporter's to retry
+            // and to log; the events stay buffered.
+            let inner = self.inner.clone();
+            py.detach(move || {
+                let _ = inner.flush_chunk(run_id, false);
+            });
+        } else if backlog.is_multiple_of(FLUSH_EVENTS) {
+            self.inner.wake();
+        }
         Ok(text)
     }
 
@@ -810,6 +857,7 @@ impl Client {
 
     fn close(&self, py: Python<'_>) {
         self.inner.stop.store(true, Ordering::SeqCst);
+        self.inner.wake();
         let handle = self.thread.lock().unwrap_or_else(|p| p.into_inner()).take();
         py.detach(move || {
             if let Some(h) = handle {

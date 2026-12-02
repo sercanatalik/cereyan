@@ -164,8 +164,6 @@ fn restore_pause(state: &Arc<AppState>) -> Option<Pause> {
     }
     pause
 }
-/// Engines are warmed this long before a scheduled run is due.
-pub const PREWARM_SECS: i64 = 5;
 /// The mark a waiting run carries in its state details when a person skipped
 /// its fire: `details.skip = "user"`. `schedule_skip` is the durable record;
 /// the mark only saves the Due handler a lookup and never outlives the table.
@@ -613,6 +611,20 @@ fn create_scheduled_run(
 
 /// Ensure the schedule has enough future Scheduled runs and arm their timers.
 pub fn materialize(state: &Arc<AppState>, schedule_id: i64) {
+    materialize_arming(state, schedule_id, true);
+}
+
+/// A schedule's fire: extend the look-ahead and arm only the runs this call
+/// creates. The runs the schedule already held were armed when they were
+/// created, or when the server started, and nothing since has taken their
+/// timers away: an edit, a resume and a restart all go through `materialize`.
+/// Arming them again on every fire cost three timer operations for each of
+/// the sixty or so runs a minutely schedule holds, to change nothing.
+fn materialize_fired(state: &Arc<AppState>, schedule_id: i64) {
+    materialize_arming(state, schedule_id, false);
+}
+
+fn materialize_arming(state: &Arc<AppState>, schedule_id: i64, arm_existing: bool) {
     let Some(row) = state.scheduler.get(schedule_id) else {
         return;
     };
@@ -653,6 +665,8 @@ pub fn materialize(state: &Arc<AppState>, schedule_id: i64) {
         .filter(|r| !is_mark_skip(&r.details))
         .count();
     let mut created = 0;
+    // Where the runs this call creates begin in `existing`.
+    let held = existing.len();
     while existing.len() < LOOKAHEAD_MAX && (starting < LOOKAHEAD_RUNS || cursor < horizon) {
         let next = match row.schedule.next_after(cursor) {
             Ok(Some(n)) => n,
@@ -688,7 +702,12 @@ pub fn materialize(state: &Arc<AppState>, schedule_id: i64) {
         }
     }
     let flow_deadline = FlowOptions::from_map(&flow.options).start_deadline;
-    for mark in &existing {
+    let to_arm = if arm_existing {
+        &existing[..]
+    } else {
+        &existing[held..]
+    };
+    for mark in to_arm {
         if let Some(fire) = mark.scheduled_time {
             let marked = is_mark_skip(&mark.details);
             let due = fire + jitter_offset(row.id, fire, row.jitter);
@@ -903,7 +922,12 @@ pub fn jitter_offset(schedule_id: i64, fire: i64, jitter_secs: i64) -> i64 {
     (hash % modulus) as i64
 }
 
-/// Arm a Scheduled run's due, late-check and pre-warm timers.
+/// Arm a Scheduled run's due and late-check timers.
+///
+/// There is no pre-warm. A timer used to wake the engine pool five seconds
+/// before the run was due, but a run enters the queue only when it is due, so
+/// the pool found nothing to start; and the timer carried no run id, so it was
+/// never removed, and every re-arming of a run left another behind.
 pub fn arm_run(state: &Arc<AppState>, run_id: i64, due: i64, skipped: bool) {
     state.timer.remove_run_events(run_id);
     state.timer.push(due, TimerEvent::Due(run_id));
@@ -915,11 +939,6 @@ pub fn arm_run(state: &Arc<AppState>, run_id: i64, due: i64, skipped: bool) {
         due + LATE_AFTER_SECS * 1_000_000,
         TimerEvent::LateCheck(run_id),
     );
-    // Pre-warm an engine shortly before the run is due.
-    let prewarm = due - PREWARM_SECS * 1_000_000;
-    if prewarm > now_micros() {
-        state.timer.push(prewarm, TimerEvent::Wake);
-    }
 }
 
 /// Handle a schedule edit or resume: drop unstarted runs and rebuild.
@@ -1214,6 +1233,17 @@ pub fn preview(schedule: &Schedule, count: usize) -> Result<Vec<i64>, String> {
 }
 
 /// The scheduler task: sleep until the earliest timer, then handle every due event.
+/// The events that came due together, with every run that is due ahead of the
+/// rest, each group in its own order. A schedule's fire builds its next runs,
+/// which is several writes; handled in heap order, fifty schedules due at one
+/// instant made the last run wait behind forty-nine of those.
+fn due_first<T>(batch: Vec<(T, TimerEvent)>) -> Vec<(T, TimerEvent)> {
+    let (due, rest): (Vec<_>, Vec<_>) = batch
+        .into_iter()
+        .partition(|(_, event)| matches!(event, TimerEvent::Due(_)));
+    due.into_iter().chain(rest).collect()
+}
+
 pub async fn run_loop(state: Arc<AppState>, mut shutdown: watch::Receiver<bool>) {
     loop {
         let now = now_micros();
@@ -1231,6 +1261,7 @@ pub async fn run_loop(state: Arc<AppState>, mut shutdown: watch::Receiver<bool>)
         if due.is_empty() {
             continue;
         }
+        let due = due_first(due);
         let st = state.clone();
         let _ = tokio::task::spawn_blocking(move || {
             for (_, event) in due {
@@ -1243,7 +1274,7 @@ pub async fn run_loop(state: Arc<AppState>, mut shutdown: watch::Receiver<bool>)
 
 fn handle(state: &Arc<AppState>, event: TimerEvent) {
     match event {
-        TimerEvent::Fire(schedule_id) => materialize(state, schedule_id),
+        TimerEvent::Fire(schedule_id) => materialize_fired(state, schedule_id),
         TimerEvent::Due(run_id) => {
             let Some(run) = state.store.get_run(run_id).ok().flatten() else {
                 return;
@@ -1340,9 +1371,6 @@ fn handle(state: &Arc<AppState>, event: TimerEvent) {
             state
                 .timer
                 .push(now + PERSIST_EVERY_SECS * 1_000_000, TimerEvent::Persist);
-        }
-        TimerEvent::Wake => {
-            state.supervisor.ensure_capacity(state);
         }
         TimerEvent::Expectation(id) => crate::rules::expectation_due(state, id),
         TimerEvent::RuleClock(rule_id) => crate::rules::clock_tick(state, rule_id),
@@ -1581,5 +1609,134 @@ mod skip_mark_tests {
             );
             assert_eq!(is_mark_skip(&marks[&id].details), from_mark);
         }
+    }
+}
+
+#[cfg(test)]
+mod due_first_tests {
+    use super::*;
+
+    #[test]
+    fn runs_that_are_due_come_before_everything_else_in_order() {
+        let batch = vec![
+            (1, TimerEvent::Fire(10)),
+            (2, TimerEvent::Due(1)),
+            (3, TimerEvent::LateCheck(1)),
+            (4, TimerEvent::Due(2)),
+            (5, TimerEvent::Fire(11)),
+        ];
+        let order: Vec<i32> = due_first(batch).into_iter().map(|(at, _)| at).collect();
+        assert_eq!(order, vec![2, 4, 1, 3, 5]);
+    }
+}
+
+#[cfg(test)]
+mod fire_tests {
+    use super::*;
+    use crate::api::flows::list_flows_tests::state_with_flows;
+    use cereyan_store::ScheduleWrite;
+    use tempfile::TempDir;
+
+    /// A schedule that fires every minute, anchored now, on a real state.
+    fn minutely(state: &Arc<AppState>) -> i64 {
+        let flow = state.store.list_flows(None).unwrap()[0].id;
+        let spec = Schedule::Interval {
+            interval: 60.0,
+            anchor: Some(now_micros()),
+            timezone: None,
+        };
+        let id = state
+            .store
+            .upsert_schedule(ScheduleWrite {
+                id: None,
+                flow_id: flow,
+                spec: serde_json::to_string(&spec).unwrap(),
+                catchup: "skip".into(),
+                catchup_max: 100,
+                catchup_window: None,
+                jitter: 0,
+                start_deadline: None,
+                active: true,
+                source: "ui".into(),
+                code_key: None,
+                persist: true,
+            })
+            .unwrap();
+        rebuild(state, id);
+        id
+    }
+
+    fn waiting(state: &Arc<AppState>, schedule: i64) -> usize {
+        state
+            .store
+            .future_run_marks(schedule, now_micros())
+            .unwrap()
+            .len()
+    }
+
+    #[test]
+    fn firing_again_and_again_leaves_the_timers_as_they_were() {
+        let dir = TempDir::new().unwrap();
+        let state = state_with_flows(&dir, &[("p", "etl", None, None)]);
+        let schedule = minutely(&state);
+        let runs = waiting(&state, schedule);
+        assert!(runs >= 50, "an hour of a minutely schedule: {runs}");
+        // A due timer and a late check for each waiting run, and the fire.
+        let armed = state.timer.len();
+        assert_eq!(
+            armed,
+            runs * 2 + 1,
+            "no timer but the due, the late check and the fire"
+        );
+
+        // A fire that creates nothing arms nothing; a hundred of them used to
+        // leave six thousand pre-warm timers behind.
+        for _ in 0..100 {
+            materialize_fired(&state, schedule);
+        }
+        assert_eq!(waiting(&state, schedule), runs);
+        assert_eq!(state.timer.len(), armed);
+    }
+
+    #[test]
+    fn a_restart_arms_every_waiting_run() {
+        let dir = TempDir::new().unwrap();
+        let state = state_with_flows(&dir, &[("p", "etl", None, None)]);
+        let schedule = minutely(&state);
+        let runs = waiting(&state, schedule);
+        let armed = state.timer.len();
+        // As after a restart: the runs are in the store and no timer is held.
+        state.timer.clear();
+        assert_eq!(state.timer.len(), 0);
+        materialize(&state, schedule);
+        assert_eq!(waiting(&state, schedule), runs, "nothing new to create");
+        assert_eq!(state.timer.len(), armed, "every waiting run is armed again");
+    }
+
+    #[test]
+    fn a_fire_arms_the_run_it_creates() {
+        let dir = TempDir::new().unwrap();
+        let state = state_with_flows(&dir, &[("p", "etl", None, None)]);
+        let schedule = minutely(&state);
+        let runs = waiting(&state, schedule);
+        let armed = state.timer.len();
+        // The furthest run goes, so the look-ahead has room for one more.
+        let first = state
+            .store
+            .future_run_marks(schedule, now_micros())
+            .unwrap()
+            .into_iter()
+            .max_by_key(|m| m.scheduled_time)
+            .unwrap();
+        state.timer.remove_run_events(first.id);
+        assert!(state.store.delete_run(first.id).unwrap());
+        assert_eq!(state.timer.len(), armed - 2);
+        materialize_fired(&state, schedule);
+        assert_eq!(
+            waiting(&state, schedule),
+            runs,
+            "the fire created the next run"
+        );
+        assert_eq!(state.timer.len(), armed, "and armed that one run");
     }
 }

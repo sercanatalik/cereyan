@@ -21,7 +21,7 @@ from .. import logging as run_logging
 from ..config import load_project_config
 from .. import effects
 from ..exceptions import Abort, CereyanError, RunPaused, Snooze, TaskInDoubt
-from ..results import _hash_inputs, cache_key, checkpoint_key, encode, result_store
+from ..results import INLINE_MAX, _hash_inputs, cache_key, checkpoint_key, encode, inline_ref, result_store
 from ..runners import Future, ThreadRunner, UpstreamFailed, collect_futures, resolve_futures
 from ..schedules import retry_delay_for
 from ..targets import resolve_output
@@ -651,9 +651,25 @@ def _release_resources(run: context.RunContext, lease) -> None:
         run.backend.release_resources(lease)
 
 
+def _run_result_store(run: context.RunContext):
+    """The result store of this process, made once per run rather than per task."""
+    store = getattr(run, "_result_store", None)
+    if store is None:
+        store = run._result_store = result_store(resolved_home())
+    return store
+
+
+def _task_signature(task) -> inspect.Signature:
+    """The task function's signature, inspected once and kept on the task."""
+    signature = getattr(task, "_signature", None)
+    if signature is None:
+        signature = task._signature = inspect.signature(task.fn)
+    return signature
+
+
 def _bind_task_values(task, args: tuple, kwargs: dict) -> dict[str, Any]:
     try:
-        bound = inspect.signature(task.fn).bind_partial(*args, **kwargs)
+        bound = _task_signature(task).bind_partial(*args, **kwargs)
         return dict(bound.arguments)
     except TypeError:
         return dict(kwargs)
@@ -690,7 +706,7 @@ def _execute_task_body(run: context.RunContext, task, args: tuple, kwargs: dict,
     store = None
     key = None
     if task.persist_result:
-        store = result_store(resolved_home())
+        store = _run_result_store(run)
         if task.cache:
             key = cache_key(task.key, task.fn, task.cache, values)
             hit, cached = store.read(key) if not run.force else (False, None)
@@ -710,7 +726,11 @@ def _execute_task_body(run: context.RunContext, task, args: tuple, kwargs: dict,
         result = _drive_generator(result, logger)
     if store is not None and key is not None:
         store.write(key, result, task.serializer, task.cache_expires)
-    checkpoint = _write_checkpoint(run, task, dynamic_key, external_id, input_hash, result, logger) if checkpointing else None
+    checkpoint = (
+        _write_checkpoint(run, task, dynamic_key, external_id, input_hash, result, logger,
+                          stored=key if store is not None else None)
+        if checkpointing else None
+    )
     return result, checkpoint
 
 
@@ -723,18 +743,26 @@ def _replay_checkpoint(run: context.RunContext, task, dynamic_key: str, input_ha
         if entry is not None:
             logger.info("task %s diverged from its checkpoint; replay ends here", dynamic_key)
         return None
-    hit, value = result_store(resolved_home()).read(entry["result_ref"])
+    ref = entry["result_ref"]
+    # A reference that carries its result is named, not quoted.
+    label = "inline" if ref.startswith("inline:") else ref[:24]
+    hit, value = _run_result_store(run).read(ref)
     if not hit:
         run.stop_replaying()
-        logger.info("task %s checkpoint %s is gone; replay ends here", dynamic_key, entry["result_ref"][:24])
+        logger.info("task %s checkpoint %s is gone; replay ends here", dynamic_key, label)
         return None
     logger.info("task %s replayed from checkpoint", dynamic_key)
-    return value, f"checkpoint {entry['result_ref'][:24]}"
+    return value, f"checkpoint {label}"
 
 
 def _write_checkpoint(run: context.RunContext, task, dynamic_key: str, external_id: str, input_hash: str | None,
-                      result, logger) -> dict | None:
-    """Persist the task's result as a checkpoint of the run; None when it cannot be."""
+                      result, logger, stored: str | None = None) -> dict | None:
+    """Persist the task's result as a checkpoint of the run; None when it cannot be.
+
+    A small result travels inside the reference, to be kept in the store with the
+    task run. A large one is a file: the one ``persist_result`` just wrote under
+    ``stored``, when there is one, or a file of the checkpoint's own.
+    """
     try:
         payload = encode(result, task.serializer)
     except Exception as exc:  # noqa: BLE001 - not every result can be stored
@@ -744,13 +772,24 @@ def _write_checkpoint(run: context.RunContext, task, dynamic_key: str, external_
     if limit and len(payload) > limit:
         logger.debug("task %s not checkpointed: %d bytes exceeds checkpoint_max_bytes", dynamic_key, len(payload))
         return None
-    key = checkpoint_key(run.external_id, external_id)
-    try:
-        result_store(resolved_home()).write_encoded(key, payload, task.serializer)
-    except OSError as exc:
-        logger.debug("task %s not checkpointed: %s", dynamic_key, exc)
-        return None
-    run.record_checkpoint(dynamic_key, task.key, input_hash or "", key)
+    if len(payload) <= INLINE_MAX:
+        key = inline_ref(payload, task.serializer)
+    elif stored is not None:
+        key = stored
+    else:
+        key = checkpoint_key(run.external_id, external_id)
+        try:
+            _run_result_store(run).write_encoded(key, payload, task.serializer)
+        except OSError as exc:
+            logger.debug("task %s not checkpointed: %s", dynamic_key, exc)
+            return None
+    # Kept in memory only where this process can replay it: a retry of a flow
+    # that asked for `checkpoint=True`, or an offline run that snoozes and goes
+    # round again. An engine's run otherwise replays from what the server hands
+    # the next attempt, and holding every checkpoint of a wide run costs about a
+    # kilobyte a task for nothing.
+    if run.flow.checkpoint is True or getattr(run.backend, "offline", False):
+        run.record_checkpoint(dynamic_key, task.key, input_hash or "", key)
     return {"input_hash": input_hash, "result_ref": key}
 
 
@@ -770,7 +809,7 @@ def _run_task_attempts(run: context.RunContext, task, args: tuple, kwargs: dict,
             # Unless the server knows the call started, a crash during it would
             # look like a call that never ran, and the rerun would run it again.
             raise CereyanError(f"task {dynamic_key} is once=True and its start could not be reported; not executing")
-        logger.info("task %s started", dynamic_key)
+        logger.debug("task %s started", dynamic_key)
         if _in_doubt(run, task, dynamic_key):
             how = "answer"
             if settled is None:
@@ -805,7 +844,7 @@ def _run_task_attempts(run: context.RunContext, task, args: tuple, kwargs: dict,
                     return result
                 details = {"checkpoint": outcome} if outcome else None
                 state = backend.transition_task_run(external_id, "Completed", None, None, details)
-                logger.info("task %s completed", dynamic_key)
+                logger.debug("task %s completed", dynamic_key)
                 run_hooks(task.on_completion, task, _run_dict(run), state, logger)
                 return result
             except BaseException as exc:
@@ -942,7 +981,7 @@ async def run_async_unit(
             message = f"unit {dynamic_key} is once and its start could not be reported; not executing"
             backend.transition_task_run(external_id, "Failed", None, message, None)
             raise CereyanError(message)
-        logger.info("task %s started", dynamic_key)
+        logger.debug("task %s started", dynamic_key)
         if once and dynamic_key in run.in_doubt:
             try:
                 settled = await _settle_unit(dynamic_key, probe, defer, logger)
@@ -1008,7 +1047,7 @@ async def run_async_unit(
                 except Exception as exc:  # noqa: BLE001 - a summary is a convenience, never a failure
                     logger.debug("task %s: no summary: %s", dynamic_key, exc)
             backend.transition_task_run(external_id, "Completed", None, None, details or None)
-            logger.info("task %s completed", dynamic_key)
+            logger.debug("task %s completed", dynamic_key)
             return result
     finally:
         if once:

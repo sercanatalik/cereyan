@@ -30,7 +30,14 @@ vi.mock("@/lib/live", () => ({
 const NOW = Date.now() * 1000;
 let count = 1;
 let warm = 1;
-let engines: { id: string; status: string; module: string; run_id: number | null; since_secs: number }[] = [];
+let engines: {
+  id: string;
+  status: string;
+  module: string;
+  run_id: number | null;
+  since_secs: number;
+  running_tasks?: string[];
+}[] = [];
 let inLine = true;
 const patches: unknown[] = [];
 const posts: string[] = [];
@@ -292,7 +299,14 @@ test("the Capacity card shows busy of total, CPU, and the queue-depth sparkline"
 test("a running slot shows its run, flow and task; an idle one its module", async () => {
   count = 2;
   engines = [
-    { id: "e1", status: "running", module: "etl.orders", run_id: 40, since_secs: 12 },
+    {
+      id: "e1",
+      status: "running",
+      module: "etl.orders",
+      run_id: 40,
+      since_secs: 12,
+      running_tasks: ["transform-0"],
+    },
     { id: "e2", status: "idle", module: "ml.pipeline", run_id: null, since_secs: 300 },
   ];
   mount("/queue");
@@ -310,7 +324,14 @@ test("a running slot shows its run, flow and task; an idle one its module", asyn
 test("removing a processor stops no engine: both keep running and the busy count says so", async () => {
   count = 2;
   engines = [
-    { id: "e1", status: "running", module: "etl.orders", run_id: 40, since_secs: 12 },
+    {
+      id: "e1",
+      status: "running",
+      module: "etl.orders",
+      run_id: 40,
+      since_secs: 12,
+      running_tasks: ["transform-0"],
+    },
     { id: "e2", status: "running", module: "etl.orders", run_id: 42, since_secs: 5 },
   ];
   mount("/queue");
@@ -333,7 +354,14 @@ test("warm engines are shown and changed next to processors, never below them", 
   count = 2;
   warm = 3;
   engines = [
-    { id: "e1", status: "running", module: "etl.orders", run_id: 40, since_secs: 12 },
+    {
+      id: "e1",
+      status: "running",
+      module: "etl.orders",
+      run_id: 40,
+      since_secs: 12,
+      running_tasks: ["transform-0"],
+    },
     { id: "e2", status: "idle", module: "ml.pipeline", run_id: null, since_secs: 300 },
   ];
   mount("/queue");

@@ -21,6 +21,10 @@ use crate::{ServeConfig, ServerError};
 
 pub struct AppState {
     pub config: ServeConfig,
+    /// What agents may be given on this host, once the host has worked it out.
+    /// It imports the agent library to do so, which takes a few hundred
+    /// milliseconds, so it arrives after start rather than holding start up.
+    pub agent_catalogue: std::sync::OnceLock<serde_json::Value>,
     pub store: Arc<Store>,
     pub index: ActiveIndex,
     pub stream: Broadcaster,
@@ -263,6 +267,7 @@ impl AppState {
             crate::ui::DEFAULT_TITLE.into()
         });
         let state = AppState {
+            agent_catalogue: std::sync::OnceLock::new(),
             supervisor: Supervisor::new(&config),
             mcp: crate::mcp::Sessions::default(),
             samples: crate::metrics::Samples::default(),
@@ -755,19 +760,14 @@ impl AppState {
     }
 
     pub fn publish_run(&self, run: &Run) {
-        self.stream.publish(
-            "run.updated",
-            run.id.to_string(),
-            serde_json::to_value(run).unwrap_or_default(),
-        );
+        // Written straight to the text that is sent; no parsed tree between.
+        self.stream.publish("run.updated", run.id.to_string(), run);
     }
 
     pub fn publish_task_run(&self, task_run: &TaskRun) {
-        self.stream.publish(
-            "task_run.updated",
-            task_run.id.to_string(),
-            serde_json::to_value(task_run).unwrap_or_default(),
-        );
+        // Written straight to the text that is sent; no parsed tree between.
+        self.stream
+            .publish("task_run.updated", task_run.id.to_string(), task_run);
     }
 
     pub fn publish_logs(&self, run_id: i64, last_id: i64, count: usize) {

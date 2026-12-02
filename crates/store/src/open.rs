@@ -84,6 +84,11 @@ pub fn take_lock(home: &Path) -> Result<File> {
     Ok(file)
 }
 
+/// Prepared statements kept per connection. The store has well over the
+/// default of 16 distinct statements on its common paths, and a statement that
+/// falls out of the cache is compiled again on its next use.
+const STATEMENT_CACHE: usize = 128;
+
 const PRAGMAS: &str = "
     PRAGMA journal_mode = WAL;
     PRAGMA synchronous = NORMAL;
@@ -105,6 +110,7 @@ pub fn open_writer(db_path: &Path) -> Result<Connection> {
     // Incremental vacuum only takes effect on a database created with it.
     let _ = conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL");
     conn.execute_batch(PRAGMAS)?;
+    conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
     Ok(conn)
 }
 
@@ -116,6 +122,7 @@ pub fn open_reader(db_path: &Path) -> Result<Connection> {
     conn.execute_batch(
         "PRAGMA busy_timeout = 5000; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16384; PRAGMA mmap_size = 268435456;",
     )?;
+    conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
     Ok(conn)
 }
 

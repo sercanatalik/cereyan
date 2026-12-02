@@ -39,6 +39,38 @@ pub struct RulesState {
     guards: Mutex<HashMap<i64, GuardState>>,
     /// Last evaluated tick of each clock-armed rule (microseconds).
     clock_last: Mutex<HashMap<i64, i64>>,
+    /// The context last read for a run, with when: the task events of one run
+    /// arrive together and all read the same run and flow. Only `task_run.*`
+    /// events take it, and only for `CONTEXT_REUSE`; any other event reads the
+    /// run again, so a rule that looks at a run's state sees the state.
+    last_context: Mutex<Option<(i64, std::time::Instant, RunContext)>>,
+    /// Where firings go to be carried out; the workers start with the first one.
+    work: Mutex<Option<std::sync::mpsc::Sender<Firing>>>,
+}
+
+/// One event's firings, to run on a rule worker.
+type Firing = Box<dyn FnOnce() + Send>;
+
+/// Threads that carry out rule firings. A firing waits for one when all are
+/// busy. Each event's firings used to get a thread of their own, so a backfill
+/// failing under an on-failure rule started a thread for every run.
+pub const RULE_WORKERS: usize = 4;
+
+/// How long the task events of a run may share one read of the run.
+const CONTEXT_REUSE: Duration = Duration::from_secs(1);
+
+/// Whether a rule could match an event of this name at all: its `when`, or the
+/// `unless` of an expectation, names the event or names none. Everything else
+/// about a match needs the run, which is a read of the store; this needs only
+/// the name.
+fn names_event(rule: &RuleRow, name: &str) -> bool {
+    let clause = |m: &cereyan_core::RuleMatch| {
+        m.events.is_empty()
+            || m.events
+                .iter()
+                .any(|p| cereyan_rules::name_matches(p, name))
+    };
+    clause(&rule.spec.when) || rule.spec.unless.as_ref().is_some_and(clause)
 }
 
 /// Cron of a clock-armed rule as a schedule.
@@ -82,6 +114,34 @@ impl serde::Serialize for RuleList {
 }
 
 impl RulesState {
+    /// Queue one event's firings for the rule workers, in the order given.
+    fn submit(&self, firing: Firing) {
+        let mut work = self.work.lock().unwrap_or_else(|e| e.into_inner());
+        let sender = work.get_or_insert_with(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<Firing>();
+            let rx = Arc::new(Mutex::new(rx));
+            for _ in 0..RULE_WORKERS {
+                let rx = rx.clone();
+                let _ = std::thread::Builder::new()
+                    .name("cereyan-rules".into())
+                    .spawn(move || loop {
+                        // Held only to take the next firing, not while it runs.
+                        let next = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                        match next {
+                            Ok(firing) => {
+                                // A firing that panics takes only itself down.
+                                let _ =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(firing));
+                            }
+                            Err(_) => return,
+                        }
+                    });
+            }
+            tx
+        });
+        let _ = sender.send(firing);
+    }
+
     /// The whole rule set, shared. Callers read fields through `Deref`; the
     /// ones that need owned rows flatten it themselves.
     pub fn all(&self) -> Arc<Vec<Arc<RuleRow>>> {
@@ -295,7 +355,7 @@ pub fn expectation_due(state: &Arc<AppState>, id: i64) {
     }
     let run: Option<Run> = exp
         .run_id
-        .and_then(|r| state.store.get_run(r).ok().flatten());
+        .and_then(|r| state.store.get_run_bare(r).ok().flatten());
     let flow: Option<Flow> = run
         .as_ref()
         .map(|r| r.flow_id)
@@ -486,18 +546,48 @@ fn lapse(state: &Arc<AppState>, rule: &RuleRow, ctx: RunContext, exp: Option<&Ex
     }
     let st = state.clone();
     let rule = rule.clone();
-    std::thread::Builder::new()
-        .name("cereyan-rules".into())
-        .spawn(move || fire(&st, &rule, &event, &ctx))
-        .ok();
+    state
+        .rules
+        .submit(Box::new(move || fire(&st, &rule, &event, &ctx)));
 }
 
 pub const ACTION_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The run in the context carries no task counts: this runs for every event a
+/// rule might match, and counting a run's task runs per event makes each event
+/// cost more as the run grows. `template_context_for` adds them for templates.
 fn context_for(state: &AppState, event: &Event) -> RunContext {
+    let task_event = event.name.starts_with("task_run.");
+    if let (true, Some(run_id)) = (task_event, event.run_id) {
+        let last = state
+            .rules
+            .last_context
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((id, at, ctx)) = last.as_ref() {
+            if *id == run_id && at.elapsed() < CONTEXT_REUSE {
+                return ctx.clone();
+            }
+        }
+    }
+    let ctx = read_context(state, event);
+    if let Some(run_id) = event.run_id {
+        // Kept without the result: that belongs to a finished run's own event.
+        let mut kept = ctx.clone();
+        kept.result = None;
+        *state
+            .rules
+            .last_context
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((run_id, std::time::Instant::now(), kept));
+    }
+    ctx
+}
+
+fn read_context(state: &AppState, event: &Event) -> RunContext {
     let run: Option<Run> = event
         .run_id
-        .and_then(|id| state.store.get_run(id).ok().flatten());
+        .and_then(|id| state.store.get_run_bare(id).ok().flatten());
     let flow: Option<Flow> = run
         .as_ref()
         .map(|r| r.flow_id)
@@ -557,6 +647,15 @@ pub fn on_event(state: &Arc<AppState>, event: Event) {
         return;
     }
     let rules = state.rules.all();
+    // The index is keyed by the first part of the name, so a rule on
+    // `run.failed` is a candidate for every `run.*` event. Look at the names
+    // before reading the run: most events are named by no rule.
+    if !rules
+        .iter()
+        .any(|r| is_candidate(&candidates, r.id) && names_event(r, &event.name))
+    {
+        return;
+    }
     let ctx = context_for(state, &event);
     let now = now_micros();
     if !event.name.starts_with("expectation.") {
@@ -589,8 +688,15 @@ pub fn on_event(state: &Arc<AppState>, event: Event) {
                 _ => 0,
             };
             if let Some(expr) = &rule.spec.condition {
-                let tctx =
-                    template_ctx.get_or_insert_with(|| template_context_for(state, &event, &ctx));
+                let tctx = template_ctx.get_or_insert_with(|| {
+                    let counts = rules.iter().any(|r| {
+                        r.spec
+                            .condition
+                            .as_deref()
+                            .is_some_and(|c| c.contains("task_counts"))
+                    });
+                    template_context_with(state, &event, &ctx, counts)
+                });
                 let mut with_loop = tctx.clone();
                 with_loop["loop"] = json!({"count": rounds});
                 match cereyan_rules::evaluate_condition(expr, &with_loop) {
@@ -638,25 +744,38 @@ pub fn on_event(state: &Arc<AppState>, event: Event) {
         return;
     }
     let st = state.clone();
-    std::thread::Builder::new()
-        .name("cereyan-rules".into())
-        .spawn(move || {
-            for (rule, rounds) in to_fire {
-                fire_with(&st, &rule, &event, &ctx, rounds);
-            }
-            for (rule, rounds) in to_limit {
-                limit(&st, &rule, &event, &ctx, rounds);
-            }
-        })
-        .ok();
+    state.rules.submit(Box::new(move || {
+        for (rule, rounds) in to_fire {
+            fire_with(&st, &rule, &event, &ctx, rounds);
+        }
+        for (rule, rounds) in to_limit {
+            limit(&st, &rule, &event, &ctx, rounds);
+        }
+    }));
 }
 
 /// The template context for an event, with `run.url` filled in.
 fn template_context_for(state: &AppState, event: &Event, ctx: &RunContext) -> Value {
+    template_context_with(state, event, ctx, true)
+}
+
+/// The same, with the run's task counts read only when `with_counts`: a
+/// condition is evaluated for every matching event, so it pays the count only
+/// when its text names `task_counts`.
+fn template_context_with(
+    state: &AppState,
+    event: &Event,
+    ctx: &RunContext,
+    with_counts: bool,
+) -> Value {
     let mut template_ctx = cereyan_rules::template_context(event, ctx);
     if let Some(run) = &ctx.run {
         if let Some(obj) = template_ctx.get_mut("run").and_then(|r| r.as_object_mut()) {
             obj.insert("url".into(), json!(run_url(state, run.id)));
+            if with_counts {
+                let counts = state.store.run_task_counts(run.id).unwrap_or_default();
+                obj.insert("task_counts".into(), json!(counts));
+            }
         }
     }
     template_ctx
@@ -1855,5 +1974,170 @@ mod arc_tests {
         let st = RulesState::default();
         st.update_counters(1, 1, Some(1));
         assert!(st.all().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod evaluation_tests {
+    use super::*;
+    use crate::api::flows::list_flows_tests::state_with_flows;
+    use cereyan_core::{RuleAction, RuleMatch, RuleSpec};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tempfile::TempDir;
+
+    fn rule(events: &[&str], unless: Option<&[&str]>) -> RuleRow {
+        let clause = |names: &[&str]| RuleMatch {
+            events: names.iter().map(|n| n.to_string()).collect(),
+            ..Default::default()
+        };
+        RuleRow {
+            id: 1,
+            external_id: cereyan_core::new_id(),
+            name: "r".into(),
+            enabled: true,
+            source: "ui".into(),
+            module: None,
+            spec: RuleSpec {
+                when: clause(events),
+                unless: unless.map(clause),
+                actions: vec![RuleAction {
+                    kind: "webhook".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            fire_count: 0,
+            last_fired: None,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn a_rule_is_asked_only_about_events_it_names() {
+        let failed = rule(&["run.failed"], None);
+        assert!(names_event(&failed, "run.failed"));
+        // The index hands it every `run.*` event; its names rule the rest out.
+        for other in [
+            "run.completed",
+            "run.running",
+            "task_run.failed",
+            "custom.thing",
+        ] {
+            assert!(!names_event(&failed, other), "{other}");
+        }
+        let prefix = rule(&["task_run.*"], None);
+        assert!(names_event(&prefix, "task_run.completed"));
+        assert!(!names_event(&prefix, "run.completed"));
+        // A rule that names no event is asked about all of them.
+        let all = rule(&[], None);
+        assert!(names_event(&all, "run.completed") && names_event(&all, "task_run.running"));
+        // An expectation is also settled by what its `unless` names.
+        let expecting = rule(&["run.running"], Some(&["run.completed"]));
+        assert!(names_event(&expecting, "run.completed"));
+        assert!(!names_event(&expecting, "run.failed"));
+    }
+
+    fn event(name: &str, run_id: i64) -> Event {
+        serde_json::from_value(json!({
+            "id": 1, "seq": 1, "external_id": cereyan_core::new_id(), "name": name, "occurred": 0,
+            "resource": {"kind": "run", "id": "", "name": ""}, "run_id": run_id,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn task_events_of_a_run_share_one_read_and_run_events_read_again() {
+        let dir = TempDir::new().unwrap();
+        let state = state_with_flows(&dir, &[("p", "etl", None, None)]);
+        let flow = state.store.list_flows(None).unwrap()[0].id;
+        let (run, _) = state
+            .store
+            .create_run(flow, "first-name", "{}", "[]")
+            .unwrap();
+
+        let seen = |name: &str| {
+            context_for(&state, &event(name, run))
+                .run
+                .map(|r| r.state.state_type)
+        };
+        assert_eq!(seen("task_run.running"), Some(StateType::Scheduled));
+        // The run moves on in the store.
+        state
+            .store
+            .transition_run(run, cereyan_core::State::new(StateType::Pending), false)
+            .unwrap();
+        // A task event of the same run, a moment later, reuses the read...
+        assert_eq!(seen("task_run.completed"), Some(StateType::Scheduled));
+        // ...and an event about the run itself reads it again, and is what the
+        // task events after it then share.
+        assert_eq!(seen("run.pending"), Some(StateType::Pending));
+        assert_eq!(seen("task_run.completed"), Some(StateType::Pending));
+        // Another run's task event does not take this run's context.
+        let (other, _) = state.store.create_run(flow, "second", "{}", "[]").unwrap();
+        let ctx = context_for(&state, &event("task_run.running", other));
+        assert_eq!(ctx.run.map(|r| r.id), Some(other));
+    }
+
+    #[test]
+    fn a_burst_of_firings_is_all_carried_out_by_a_few_workers() {
+        let rules = RulesState::default();
+        let running = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let (done, finished) = std::sync::mpsc::channel();
+        for job in 0..500usize {
+            let (running, most, order, done) =
+                (running.clone(), most.clone(), order.clone(), done.clone());
+            rules.submit(Box::new(move || {
+                let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                most.fetch_max(now, Ordering::SeqCst);
+                // One event's firings, in the order they were evaluated.
+                for step in 0..3 {
+                    order.lock().unwrap().push((job, step));
+                }
+                std::thread::sleep(Duration::from_micros(200));
+                running.fetch_sub(1, Ordering::SeqCst);
+                let _ = done.send(());
+            }));
+        }
+        for _ in 0..500 {
+            finished
+                .recv_timeout(Duration::from_secs(30))
+                .expect("every firing is carried out");
+        }
+        let most = most.load(Ordering::SeqCst);
+        assert!(most <= RULE_WORKERS, "{most} firings ran at once");
+        assert!(most > 1, "the workers share the burst");
+        let order = order.lock().unwrap();
+        assert_eq!(order.len(), 1500);
+        for job in 0..500 {
+            let steps: Vec<usize> = order
+                .iter()
+                .filter(|(j, _)| *j == job)
+                .map(|(_, s)| *s)
+                .collect();
+            assert_eq!(steps, vec![0, 1, 2], "job {job} kept its order");
+        }
+    }
+
+    #[test]
+    fn a_firing_that_panics_does_not_stop_the_workers() {
+        let rules = RulesState::default();
+        let (done, finished) = std::sync::mpsc::channel();
+        for i in 0..20 {
+            let done = done.clone();
+            rules.submit(Box::new(move || {
+                if i % 2 == 0 {
+                    panic!("one firing fails");
+                }
+                let _ = done.send(i);
+            }));
+        }
+        let mut got: Vec<i32> = (0..10)
+            .map(|_| finished.recv_timeout(Duration::from_secs(30)).unwrap())
+            .collect();
+        got.sort_unstable();
+        assert_eq!(got, vec![1, 3, 5, 7, 9, 11, 13, 15, 17, 19]);
     }
 }

@@ -97,6 +97,10 @@ beforeEach(() => {
     if (p === "/api/vocabulary") return json(VOCABULARY);
     if (p === "/api/rules") return json(RULES);
     if (p === "/api/counts") return json({ runs: {}, task_runs: {}, active: 0, flows: {} });
+    if (p === "/api/flows/names")
+      return json(
+        [].map((f: any) => ({ id: f.id, project: f.project, name: f.name, group: f.group ?? f.project })),
+      );
     if (p === "/api/flows") return json([]);
     if (p === "/api/settings") return json({ engine_saturation_risk: false, saturation_flows: [] });
     return json({ error: `unmocked ${init?.method ?? "GET"} ${p}` }, 404);

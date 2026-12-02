@@ -139,6 +139,10 @@ beforeEach(() => {
       expect(url.searchParams.get("ids")).toBe("1,2");
       return json(comparison);
     }
+    if (p === "/api/flows/names")
+      return json(
+        [].map((f: any) => ({ id: f.id, project: f.project, name: f.name, group: f.group ?? f.project })),
+      );
     if (p === "/api/flows") return json([]);
     return json({ error: `unmocked ${method} ${p}` }, 404);
   });

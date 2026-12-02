@@ -104,6 +104,10 @@ beforeEach(() => {
   fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
     const request = input instanceof Request ? input : null;
     const p = new URL(request ? request.url : String(input), "http://x").pathname;
+    if (p === "/api/flows/names")
+      return json(
+        FLOWS.map((f: any) => ({ id: f.id, project: f.project, name: f.name, group: f.group ?? f.project })),
+      );
     if (p === "/api/flows") return json(FLOWS);
     if (p === "/api/settings") return json({ engine_saturation_risk: false, saturation_flows: [] });
     if (p === "/api/server")

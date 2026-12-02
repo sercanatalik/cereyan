@@ -73,7 +73,8 @@ def lane(isolated_home, tmp_path):
     d = tmp_path / "lane"
     d.mkdir()
     names = write_modules(d, 2)
-    srv = start(isolated_home, d, max_engines=2)
+    # Module scope: each engine is listed with the module it serves.
+    srv = start(isolated_home, d, max_engines=2, extra=["--engine-scope", "module"])
     try:
         yield srv, names
     finally:
@@ -128,7 +129,7 @@ def test_the_server_warns_when_modules_outnumber_engines(isolated_home, tmp_path
     d.mkdir()
     write_modules(d, 3)
     # Warm engines default to one per module, so only a smaller setting warns.
-    srv = start(isolated_home, d, max_engines=1, extra=["--warm-engines", "2"])
+    srv = start(isolated_home, d, max_engines=1, extra=["--warm-engines", "2", "--engine-scope", "module"])
     try:
         assert "3 flow modules share 2 warm engine(s)" in srv.read_log()
     finally:

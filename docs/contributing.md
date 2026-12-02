@@ -34,7 +34,7 @@ just dev     # uv sync and maturin develop: builds the extension in place
 | Path | Contents |
 |---|---|
 | `crates/core` | The model and the state rules: no I/O, no async |
-| `crates/store` | SQLite: writer thread, read pool, migrations, quarantine |
+| `crates/store` | SQLite: writer thread, read pool, the schema, quarantine |
 | `crates/rules` | Rule matching and templating |
 | `crates/server` | axum: API, UI serving, scheduler, supervisor, rules engine, MCP, retention |
 | `crates/py` | The pyo3 module `cereyan._core` |

@@ -143,6 +143,29 @@ fn downgrade_is_refused() {
 }
 
 #[test]
+fn a_database_from_3x_is_refused_and_left_alone() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("db.sqlite");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("CREATE TABLE run (id INTEGER PRIMARY KEY); PRAGMA user_version = 26;")
+        .unwrap();
+    drop(conn);
+    let before = std::fs::read(&path).unwrap();
+    match Store::open(dir.path()) {
+        Err(e @ StoreError::EarlierMajor { .. }) => {
+            let message = e.to_string();
+            assert!(message.contains("db.sqlite"), "{message}");
+            assert!(message.contains("move it aside"), "{message}");
+            assert!(message.contains("keep using the version"), "{message}");
+        }
+        other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(!dir.path().join("backups").exists());
+    assert!(!dir.path().join("db.sqlite-wal").exists());
+}
+
+#[test]
 fn migration_upgrade_from_empty_db() {
     let dir = TempDir::new().unwrap();
     let conn = rusqlite::Connection::open(dir.path().join("db.sqlite")).unwrap();
@@ -185,52 +208,6 @@ fn one_fire_of_a_schedule_holds_one_run() {
     // Runs that are not a schedule's fires may share a moment.
     assert!(make(None, None).is_ok());
     assert!(make(None, None).is_ok());
-}
-
-#[test]
-fn duplicate_fires_are_unlinked_by_the_migration() {
-    let dir = TempDir::new().unwrap();
-    {
-        // A store as an earlier release left it: schema 10, two runs for one fire.
-        let conn = rusqlite::Connection::open(dir.path().join("db.sqlite")).unwrap();
-        for sql in [
-            include_str!("../migrations/0001_init.sql"),
-            include_str!("../migrations/0002_server.sql"),
-            include_str!("../migrations/0003_scheduling.sql"),
-            include_str!("../migrations/0004_observability.sql"),
-            include_str!("../migrations/0005_counts_index.sql"),
-            include_str!("../migrations/0006_expectations.sql"),
-            include_str!("../migrations/0007_flow_group.sql"),
-            include_str!("../migrations/0008_schedule_skips.sql"),
-            include_str!("../migrations/0009_event_flow_index.sql"),
-            include_str!("../migrations/0010_task_run_pass.sql"),
-        ] {
-            conn.execute_batch(sql).unwrap();
-        }
-        conn.execute_batch(
-            "INSERT INTO flow (id, external_id, project, name, module, source_dir, created_at, last_seen_at)
-                 VALUES (1, randomblob(16), 'etl', 'daily', 'pipeline', '.', 0, 0);
-             INSERT INTO run (id, external_id, flow_id, name, created_at, schedule_id, scheduled_time)
-                 VALUES (1, randomblob(16), 1, 'first', 0, 7, 1000),
-                        (2, randomblob(16), 1, 'second', 0, 7, 1000);
-             PRAGMA user_version = 10;",
-        )
-        .unwrap();
-    }
-
-    let store = open(&dir);
-    let count = |sql: &str| -> i64 {
-        store
-            .with_reader(|c| Ok(c.query_row(sql, [], |r| r.get(0))?))
-            .unwrap()
-    };
-    // Both runs happened, so both stay; only the earlier one still claims the fire.
-    assert_eq!(count("SELECT COUNT(*) FROM run"), 2);
-    assert_eq!(
-        count("SELECT COUNT(*) FROM run WHERE schedule_id IS NOT NULL"),
-        1
-    );
-    assert_eq!(count("SELECT id FROM run WHERE schedule_id IS NOT NULL"), 1);
 }
 
 #[test]
@@ -277,71 +254,8 @@ fn one_rejected_event_does_not_discard_its_report() {
     assert_eq!(again.skipped, 3);
     assert!(again.rejected.is_empty());
     assert_eq!(store.task_runs_by_run(run, None).unwrap().len(), 1);
-}
-
-#[test]
-fn task_run_pass_migration_keeps_history() {
-    let dir = TempDir::new().unwrap();
-    {
-        // A store as an earlier release wrote it: schema 9, no `pass` column.
-        let conn = rusqlite::Connection::open(dir.path().join("db.sqlite")).unwrap();
-        for sql in [
-            include_str!("../migrations/0001_init.sql"),
-            include_str!("../migrations/0002_server.sql"),
-            include_str!("../migrations/0003_scheduling.sql"),
-            include_str!("../migrations/0004_observability.sql"),
-            include_str!("../migrations/0005_counts_index.sql"),
-            include_str!("../migrations/0006_expectations.sql"),
-            include_str!("../migrations/0007_flow_group.sql"),
-            include_str!("../migrations/0008_schedule_skips.sql"),
-            include_str!("../migrations/0009_event_flow_index.sql"),
-        ] {
-            conn.execute_batch(sql).unwrap();
-        }
-        conn.execute_batch(
-            "INSERT INTO flow (id, external_id, project, name, module, source_dir, created_at, last_seen_at)
-                 VALUES (1, randomblob(16), 'etl', 'daily', 'pipeline', '.', 0, 0);
-             INSERT INTO run (id, external_id, flow_id, name, created_at)
-                 VALUES (1, randomblob(16), 1, 'one', 0);
-             INSERT INTO task_run (id, external_id, run_id, name, task_key, dynamic_key, created_at)
-                 VALUES (7, randomblob(16), 1, 'load', 'pipeline.load', 'load-0', 0);
-             INSERT INTO task_run_state (task_run_id, type, name, timestamp)
-                 VALUES (7, 'Completed', 'Completed', 0);
-             PRAGMA user_version = 9;",
-        )
-        .unwrap();
-    }
-
-    let store = open(&dir);
-    let tasks = store.task_runs_by_run(1, None).unwrap();
-    assert_eq!(tasks.len(), 1);
-    // Ids carry over: logs, artifacts and recorded states all point at them.
-    assert_eq!(tasks[0].id, 7);
-    assert_eq!(tasks[0].dynamic_key, "load-0");
-    assert_eq!(tasks[0].pass, 0);
-    // Dropping the old table with foreign keys enforced would have cascaded
-    // into task_run_state and taken every recorded state with it.
-    let states: i64 = store
-        .with_reader(|c| {
-            Ok(c.query_row(
-                "SELECT COUNT(*) FROM task_run_state WHERE task_run_id = 7",
-                [],
-                |r| r.get(0),
-            )?)
-        })
-        .unwrap();
-    assert_eq!(states, 1);
-
-    // The same call in a later pass is a second task run, not a conflict.
-    store
-        .create_task_run(1, "load", "pipeline.load", "load-0", 1)
-        .unwrap();
-    assert_eq!(store.task_runs_by_run(1, Some(1)).unwrap().len(), 1);
-    assert_eq!(store.task_runs_by_run(1, None).unwrap().len(), 2);
-    // Twice in one pass is still refused.
-    assert!(store
-        .create_task_run(1, "load", "pipeline.load", "load-0", 1)
-        .is_err());
+    // The refused creation and the replayed batch left the totals exact.
+    assert_totals_match(&store);
 }
 
 #[test]
@@ -850,65 +764,6 @@ fn flow_group_round_trips_and_reaches_runs() {
     // Clearing it falls back to the project again.
     grouped_flow(&store, "warehouse", "load", None);
     assert_eq!(store.get_run(run).unwrap().unwrap().group, "warehouse");
-}
-
-#[test]
-fn flows_written_before_the_group_column_read_as_their_project() {
-    let dir = TempDir::new().unwrap();
-    {
-        let store = open(&dir);
-        grouped_flow(&store, "warehouse", "load", Some("nightly"));
-        grouped_flow(&store, "analytics", "rollup", None);
-    }
-    // Wind the schema back to before 0007, as an older release left it.
-    //
-    // Indexes added by later migrations must be dropped explicitly. This is not
-    // obvious: `task_run_run_state` did not need dropping, because migration
-    // 0010 rebuilds `task_run` (new table, drop, rename) and a table rebuild
-    // discards manually-added indexes — so 0018 replayed cleanly by accident.
-    // `event` is never rebuilt, so its index survives and 0019 collided with it.
-    // Migrations are not idempotent, so anything a later migration creates has
-    // to be removed here by name.
-    //
-    // The rule for the next index migration: add the index to this batch AND to
-    // the three narrower wind-backs above (`the_task_count_index_...`,
-    // `the_event_run_index_...`, `the_run_parent_index_...`,
-    // `the_run_schedule_index_...`), or `Store::open` fails with
-    // "index <name> already exists" and five unrelated tests break at once. The
-    // error names the index, so the fix is mechanical -- but it is four edits in
-    // four places, which is why it is written down rather than left in a
-    // reviewer's memory. `run_state_scheduled` (migration 0022) was the fifth.
-    {
-        let conn = rusqlite::Connection::open(dir.path().join("db.sqlite")).unwrap();
-        conn.execute_batch(
-            "DROP TABLE schedule_skip; ALTER TABLE flow DROP COLUMN flow_group; \
-             ALTER TABLE schedule DROP COLUMN catchup_window; \
-             ALTER TABLE schedule DROP COLUMN jitter; \
-             ALTER TABLE schedule DROP COLUMN start_deadline; \
-             ALTER TABLE run DROP COLUMN attributes; \
-             ALTER TABLE task_run DROP COLUMN result_ref; \
-             ALTER TABLE task_run DROP COLUMN input_hash; \
-             DROP INDEX run_unique_key; ALTER TABLE run DROP COLUMN unique_key; \
-             DROP TABLE task_state; \
-             DROP TABLE worker_flow; DROP TABLE worker; DROP INDEX run_host_start; \
-             ALTER TABLE run DROP COLUMN host; ALTER TABLE run DROP COLUMN processor; \
-             ALTER TABLE run DROP COLUMN lease; ALTER TABLE run DROP COLUMN source_hash; \
-             DROP INDEX task_run_run_state; DROP INDEX event_run_id; \
-             DROP INDEX run_parent_run_id; DROP INDEX run_schedule_id; \
-             DROP INDEX run_state_scheduled; \
-             PRAGMA user_version = 6;",
-        )
-        .unwrap();
-    }
-    let store = open(&dir);
-    let flows = store.list_flows(None).unwrap();
-    assert_eq!(flows.len(), 2);
-    // The migration adds the column without a backfill, so every row reads as
-    // its project until something declares a group again.
-    for f in &flows {
-        assert_eq!(f.group, None);
-        assert_eq!(f.group_or_project(), f.project);
-    }
 }
 
 #[test]
@@ -2222,47 +2077,6 @@ fn the_task_count_index_exists_after_open() {
     );
 }
 
-/// A database that was genuinely at the previous schema version must gain the
-/// index on open. The store is opened fully, then rolled back to 17 and its
-/// index dropped, which is the state a server upgrading from 3.0 would be in.
-#[test]
-fn the_task_count_index_is_added_to_an_older_database() {
-    let dir = TempDir::new().unwrap();
-    {
-        // Close the store first, then roll the file back with a direct
-        // connection: the store's own connections are read-only or owned by the
-        // writer thread, so a reader cannot do this.
-        drop(open(&dir));
-        let conn = rusqlite::Connection::open(dir.path().join("db.sqlite")).unwrap();
-        // Roll back to the version just before this migration, so only the
-        // migration that adds the index replays. Rolling back further would
-        // replay every later migration too, and migrations are not idempotent:
-        // an earlier revision of this test used 17 and began failing as soon as
-        // a second migration was added, which is what this comment exists to stop.
-        // Drop both indexes this test is not about, so the replay of 0018 and
-        // 0019 can create them again.
-        conn.execute_batch(
-            "DROP INDEX task_run_run_state; DROP INDEX event_run_id; \
-             DROP INDEX run_parent_run_id; DROP INDEX run_schedule_id; \
-             DROP INDEX run_state_scheduled; PRAGMA user_version = 17;",
-        )
-        .unwrap();
-    }
-    let store = open(&dir);
-    assert_eq!(
-        store
-            .with_reader(|c| Ok(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?))
-            .unwrap(),
-        cereyan_store::latest_schema_version(),
-        "the upgrade did not advance the version"
-    );
-    let plan = task_counts_plan(&store).join(" | ");
-    assert!(
-        plan.contains("COVERING INDEX"),
-        "an upgraded database did not get the covering index: {plan}"
-    );
-}
-
 #[test]
 fn task_counts_are_unchanged_by_the_index() {
     let dir = TempDir::new().unwrap();
@@ -3456,35 +3270,6 @@ fn the_new_index_does_not_change_the_other_event_plans() {
     );
 }
 
-#[test]
-fn the_event_run_index_is_added_to_an_older_database() {
-    let dir = TempDir::new().unwrap();
-    {
-        // Close the store, then roll the file back with a direct connection: the
-        // store's own connections are read-only or owned by the writer thread.
-        drop(open(&dir));
-        let conn = rusqlite::Connection::open(dir.path().join("db.sqlite")).unwrap();
-        conn.execute_batch(
-            "DROP INDEX event_run_id; DROP INDEX run_parent_run_id; DROP INDEX run_schedule_id; \
-             DROP INDEX run_state_scheduled; PRAGMA user_version = 18;",
-        )
-        .unwrap();
-    }
-    let store = open(&dir);
-    assert_eq!(
-        store
-            .with_reader(|c| Ok(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?))
-            .unwrap(),
-        cereyan_store::latest_schema_version(),
-        "the upgrade did not advance the version"
-    );
-    let plan = run_events_plan(&store).join(" | ");
-    assert!(
-        !plan.contains("SCAN event"),
-        "an upgraded database did not get the index: {plan}"
-    );
-}
-
 // ---- an event's run context --------------------------------------------------
 //
 // `record_event` runs on every event the server stores and reads six run values
@@ -3947,33 +3732,6 @@ fn the_new_index_does_not_change_the_other_run_plans() {
     }
 }
 
-#[test]
-fn the_run_parent_index_is_added_to_an_older_database() {
-    let dir = TempDir::new().unwrap();
-    {
-        drop(open(&dir));
-        let conn = rusqlite::Connection::open(dir.path().join("db.sqlite")).unwrap();
-        conn.execute_batch(
-            "DROP INDEX run_parent_run_id; DROP INDEX run_schedule_id; \
-             DROP INDEX run_state_scheduled; PRAGMA user_version = 19;",
-        )
-        .unwrap();
-    }
-    let store = open(&dir);
-    assert_eq!(
-        store
-            .with_reader(|c| Ok(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?))
-            .unwrap(),
-        cereyan_store::latest_schema_version(),
-        "the upgrade did not advance the version"
-    );
-    let plan = rerun_check_plan(dir.path()).join(" | ");
-    assert!(
-        !plan.contains("SCAN c"),
-        "an upgraded database did not get the index: {plan}"
-    );
-}
-
 // ---- a schedule's runs are found through an index -----------------------------
 //
 // `run_schedule` is a *partial* unique index over rows where both schedule_id and
@@ -4186,34 +3944,6 @@ fn the_schedule_index_does_not_change_the_other_run_plans() {
     for (((_, sql, _), a), b) in queries.iter().zip(&with).zip(&without) {
         assert_eq!(a, b, "the new index changed the plan for: {sql}");
     }
-}
-
-#[test]
-fn the_run_schedule_index_is_added_to_an_older_database() {
-    let dir = TempDir::new().unwrap();
-    {
-        drop(open(&dir));
-        let conn = rusqlite::Connection::open(dir.path().join("db.sqlite")).unwrap();
-        conn.execute_batch(
-            "DROP INDEX run_parent_run_id; DROP INDEX run_schedule_id; \
-             DROP INDEX run_state_scheduled; \
-             PRAGMA user_version = 19;",
-        )
-        .unwrap();
-    }
-    let store = open(&dir);
-    assert_eq!(
-        store
-            .with_reader(|c| Ok(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?))
-            .unwrap(),
-        cereyan_store::latest_schema_version(),
-        "the upgrade did not advance the version"
-    );
-    let plan = schedule_filter_plan(dir.path(), 1).join(" | ");
-    assert!(
-        !plan.contains("SCAN r"),
-        "an upgraded database did not get the index: {plan}"
-    );
 }
 
 // ---- a schedule's future runs are read as marks -------------------------------
@@ -5632,7 +5362,7 @@ fn without_window_index<T>(dir: &TempDir, f: impl FnOnce() -> T) -> T {
     let out = f();
     rusqlite::Connection::open(&db)
         .unwrap()
-        .execute_batch("CREATE INDEX run_state_scheduled ON run (state_type, scheduled_time)")
+        .execute_batch("CREATE INDEX run_state_scheduled ON run (state_type, scheduled_time) WHERE state_type = 'Scheduled'")
         .unwrap();
     out
 }
@@ -5682,7 +5412,7 @@ fn the_window_index_exists() {
         .unwrap();
     assert!(
         names.iter().any(|n| n == "run_state_scheduled"),
-        "the window index is created by migration 0022; found {names:?}"
+        "the schema creates the window index; found {names:?}"
     );
 }
 
@@ -6718,4 +6448,414 @@ fn latest_run_with_param_many_finds_each_flows_newest_run() {
     assert_eq!(latest[&sales].as_ref().map(|m| m.id), Some(s2));
     assert_eq!(latest[&inventory].as_ref().map(|m| m.id), Some(i1));
     assert!(latest[&empty].is_none());
+}
+
+/// `task_run_total` against a count of the rows it stands for.
+fn assert_totals_match(store: &Store) {
+    let kept: std::collections::BTreeMap<String, i64> =
+        store.task_run_counts().unwrap().into_iter().collect();
+    let counted: std::collections::BTreeMap<String, i64> = store
+        .with_reader(|c| {
+            let mut stmt = c.prepare(
+                "SELECT COALESCE(state_name, 'Pending'), COUNT(*) FROM task_run GROUP BY 1",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        })
+        .unwrap();
+    assert_eq!(kept, counted, "the kept totals equal a count of task_run");
+}
+
+#[test]
+fn task_run_totals_follow_every_kind_of_write() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    let f = flow(&store, "p", "etl");
+    assert!(store.task_run_counts().unwrap().is_empty());
+
+    let mut runs = Vec::new();
+    for r in 0..3 {
+        let (run, _) = store.create_run(f, &format!("r{r}"), "{}", "[]").unwrap();
+        runs.push(run);
+        for t in 0..5 {
+            let (task, _) = store
+                .create_task_run(run, "t", "t", &format!("t-{t}"), 0)
+                .unwrap();
+            // One task run is left with no state at all, which counts as Pending.
+            let steps = [StateType::Pending, StateType::Running, StateType::Completed];
+            for state in steps.into_iter().take(t.min(3)) {
+                store
+                    .transition_task_run(task, State::new(state), false)
+                    .unwrap();
+            }
+            if t == 4 {
+                // A transition the rules refuse changes nothing.
+                assert!(store
+                    .transition_task_run(task, State::new(StateType::Running), false)
+                    .is_err());
+            }
+        }
+    }
+    assert_totals_match(&store);
+    let totals: std::collections::BTreeMap<String, i64> =
+        store.task_run_counts().unwrap().into_iter().collect();
+    assert_eq!(totals.get("Pending"), Some(&6));
+    assert_eq!(totals.get("Running"), Some(&3));
+    assert_eq!(totals.get("Completed"), Some(&6));
+
+    // Deleting a run takes its task runs through the cascade.
+    assert!(store.delete_run(runs[0]).unwrap());
+    assert_totals_match(&store);
+    let totals: std::collections::BTreeMap<String, i64> =
+        store.task_run_counts().unwrap().into_iter().collect();
+    assert_eq!(totals.get("Completed"), Some(&4));
+
+    // The totals are in the file, not in memory: a second open reads them.
+    drop(store);
+    let store = open(&dir);
+    assert_totals_match(&store);
+    assert_eq!(
+        store
+            .task_run_counts()
+            .unwrap()
+            .into_iter()
+            .map(|(_, n)| n)
+            .sum::<i64>(),
+        10
+    );
+
+    // A reset leaves none.
+    store
+        .reset(cereyan_store::ResetScope::History, &[f])
+        .unwrap();
+    assert_totals_match(&store);
+    assert!(store.task_run_counts().unwrap().is_empty());
+}
+
+fn log_line(run: i64, timestamp: i64) -> NewLog {
+    NewLog {
+        run_id: run,
+        task_run_id: None,
+        task_run_external_id: None,
+        level: 20,
+        logger: "t".into(),
+        timestamp,
+        message: "line".into(),
+    }
+}
+
+fn log_count(store: &Store) -> i64 {
+    store
+        .with_reader(|c| Ok(c.query_row("SELECT COUNT(*) FROM log", [], |r| r.get(0))?))
+        .unwrap()
+}
+
+#[test]
+fn log_retention_deletes_what_expired_in_steps_of_one_batch() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    let f = flow(&store, "p", "etl");
+    let (run, _) = store.create_run(f, "r", "{}", "[]").unwrap();
+    // 12,000 old lines, then 3,000 that are not old enough.
+    store
+        .append_logs((0..12_000).map(|i| log_line(run, i)).collect())
+        .unwrap();
+    store
+        .append_logs((0..3_000).map(|i| log_line(run, 1_000_000 + i)).collect())
+        .unwrap();
+
+    // Nothing is old enough: nothing goes.
+    assert_eq!(store.delete_expired("log", -1, 5_000).unwrap(), 0);
+
+    let mut steps = Vec::new();
+    loop {
+        let n = store.delete_expired("log", 500_000, 5_000).unwrap();
+        steps.push(n);
+        if n < 5_000 {
+            break;
+        }
+    }
+    assert_eq!(steps, vec![5_000, 5_000, 2_000], "a batch at a time");
+    assert_eq!(log_count(&store), 3_000);
+    // And a pass with nothing left to do deletes nothing.
+    assert_eq!(store.delete_expired("log", 500_000, 5_000).unwrap(), 0);
+}
+
+#[test]
+fn a_late_stamped_log_line_goes_once_it_reaches_the_head() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    let f = flow(&store, "p", "etl");
+    let (run, _) = store.create_run(f, "r", "{}", "[]").unwrap();
+    // Ten fresh lines, then one stamped long ago: it sits behind them.
+    store
+        .append_logs((0..10).map(|i| log_line(run, 1_000 + i)).collect())
+        .unwrap();
+    store.append_logs(vec![log_line(run, 1)]).unwrap();
+
+    // A batch that covers the whole table sees it.
+    assert_eq!(store.delete_expired("log", 500, 5_000).unwrap(), 1);
+
+    // Behind more rows than a batch reads, it waits...
+    store
+        .append_logs((0..10).map(|i| log_line(run, 2_000 + i)).collect())
+        .unwrap();
+    store.append_logs(vec![log_line(run, 2)]).unwrap();
+    assert_eq!(store.delete_expired("log", 500, 5).unwrap(), 0);
+    assert_eq!(log_count(&store), 21);
+    // ...and goes with the pass after the rows ahead of it have expired.
+    let mut gone = 0;
+    loop {
+        let n = store.delete_expired("log", 5_000, 5).unwrap();
+        gone += n;
+        if n < 5 {
+            break;
+        }
+    }
+    assert_eq!(gone, 21);
+    assert_eq!(log_count(&store), 0);
+}
+
+#[test]
+fn event_retention_reads_the_head_too() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    let events: Vec<NewEvent> = (0..30)
+        .map(|i| NewEvent {
+            name: format!("custom.kind{}", i % 3),
+            ..Default::default()
+        })
+        .collect();
+    store.append_events(events).unwrap();
+    assert_eq!(store.delete_expired("event", -1, 10).unwrap(), 0);
+    let mut steps = Vec::new();
+    loop {
+        let n = store.delete_expired("event", i64::MAX, 10).unwrap();
+        steps.push(n);
+        if n < 10 {
+            break;
+        }
+    }
+    assert_eq!(steps, vec![10, 10, 10, 0]);
+}
+
+/// The plans the 4.0 schema's narrower indexes must still serve. Each query is
+/// the shape of one the store runs; the index named is the one it has to use.
+#[test]
+fn the_partial_indexes_serve_the_reads_that_used_the_full_ones() {
+    let dir = TempDir::new().unwrap();
+    let _store = open(&dir);
+    let db = dir.path().join("db.sqlite");
+    let cases: [(&str, &str); 8] = [
+        ("SELECT id FROM event WHERE flow_id = 7 ORDER BY id DESC LIMIT 10", "event_flow"),
+        ("SELECT id FROM event WHERE run_id = 7 AND id > 0 ORDER BY id LIMIT 10", "event_run_id"),
+        ("SELECT id FROM log WHERE task_run_id = 7 AND id > 0 ORDER BY id LIMIT 10", "log_task_run"),
+        ("SELECT id FROM run WHERE backfill_id = 7 ORDER BY id DESC LIMIT 1", "run_backfill"),
+        ("SELECT id FROM run WHERE parent_run_id = 7", "run_parent_run_id"),
+        ("SELECT id FROM run WHERE schedule_id = 7 ORDER BY id", "run_schedule"),
+        (
+            "SELECT id FROM run r WHERE r.state_type = 'Scheduled' AND r.scheduled_time > 1 \
+             AND r.scheduled_time <= 9 ORDER BY r.scheduled_time, r.id LIMIT 10",
+            "run_state_scheduled",
+        ),
+        ("SELECT id FROM event WHERE kind >= 'run.' AND kind < 'run.\u{10FFFF}' ORDER BY id DESC LIMIT 10", "event_kind"),
+    ];
+    for (sql, index) in cases {
+        let plan = plan_on_a_fresh_connection(&db, sql).join(" | ");
+        assert!(plan.contains(index), "`{sql}` should use {index}: {plan}");
+    }
+    // The index nothing used is gone, and event ids are no longer a unique index.
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let indexes: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(
+        !indexes.iter().any(|n| n == "run_state_start"),
+        "{indexes:?}"
+    );
+    assert!(
+        !indexes
+            .iter()
+            .any(|n| n.starts_with("sqlite_autoindex_event")),
+        "{indexes:?}"
+    );
+}
+
+#[test]
+fn retention_statements_read_in_order_without_a_sort() {
+    let dir = TempDir::new().unwrap();
+    let _store = open(&dir);
+    let db = dir.path().join("db.sqlite");
+    // The candidate read of run retention, as `delete_expired_runs` writes it.
+    let runs = "SELECT r.id FROM run r
+         WHERE r.id < COALESCE((SELECT y.id FROM run y WHERE y.created_at >= MAX(1, 2)
+                                ORDER BY y.id LIMIT 1), 9223372036854775807)
+           AND +r.state_type IN ('Completed', 'Failed', 'Cancelled', 'Crashed')
+           AND COALESCE(r.end_time, r.state_timestamp, r.created_at) < 5
+         ORDER BY r.id LIMIT 500";
+    let plan = plan_on_a_fresh_connection(&db, runs).join(" | ");
+    assert!(
+        !plan.contains("TEMP B-TREE"),
+        "no sort before the limit: {plan}"
+    );
+    assert!(
+        plan.contains("INTEGER PRIMARY KEY"),
+        "read in id order: {plan}"
+    );
+
+    let logs = "DELETE FROM log WHERE id IN (
+         SELECT id FROM (SELECT id, timestamp AS stamp FROM log ORDER BY id LIMIT 5000)
+         WHERE stamp < 5)";
+    let plan = plan_on_a_fresh_connection(&db, logs).join(" | ");
+    assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+}
+
+#[test]
+fn checkpoint_expiry_walks_only_task_runs_that_hold_one() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    let f = flow(&store, "p", "etl");
+    let (run, _) = store.create_run(f, "r", "{}", "[]").unwrap();
+    for state in [StateType::Pending, StateType::Running, StateType::Completed] {
+        store.transition_run(run, State::new(state), false).unwrap();
+    }
+    let (kept, _) = store.create_task_run(run, "t", "t", "t-0", 0).unwrap();
+    let (plain, _) = store.create_task_run(run, "t", "t", "t-1", 0).unwrap();
+    let conn = rusqlite::Connection::open(dir.path().join("db.sqlite")).unwrap();
+    conn.execute(
+        "UPDATE task_run SET result_ref = 'ckpt' WHERE id = ?1",
+        [kept],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Not old enough yet: the checkpoint stays.
+    assert_eq!(store.clear_checkpoints_before(1).unwrap(), 0);
+    assert_eq!(store.clear_checkpoints_before(i64::MAX).unwrap(), 1);
+    assert_eq!(store.clear_checkpoints_before(i64::MAX).unwrap(), 0);
+    let _ = plain;
+
+    let db = dir.path().join("db.sqlite");
+    let sql = "UPDATE task_run SET result_ref = NULL WHERE id IN (
+        SELECT t.id FROM task_run t INDEXED BY task_run_checkpoint CROSS JOIN run r
+        WHERE t.result_ref IS NOT NULL AND r.id = t.run_id
+          AND r.end_time IS NOT NULL AND r.end_time < 5
+          AND r.state_type IN ('Completed', 'Failed', 'Cancelled', 'Crashed'))";
+    let plan = plan_on_a_fresh_connection(&db, sql).join(" | ");
+    assert!(plan.contains("task_run_checkpoint"), "{plan}");
+}
+
+#[test]
+fn writes_commit_while_a_backup_is_made_and_the_copy_opens() {
+    let dir = TempDir::new().unwrap();
+    let store = std::sync::Arc::new(open(&dir));
+    let f = flow(&store, "p", "etl");
+    let (run, _) = store.create_run(f, "r", "{}", "[]").unwrap();
+    // Enough rows that the copy takes a moment.
+    for chunk in 0..40 {
+        store
+            .append_logs(
+                (0..5_000)
+                    .map(|i| log_line(run, chunk * 5_000 + i))
+                    .collect(),
+            )
+            .unwrap();
+    }
+    let before = log_count(&store);
+
+    let copier = {
+        let store = store.clone();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let path = store.backup().unwrap();
+            (path, started.elapsed())
+        })
+    };
+    // Writes made while the copy runs each commit in their own time.
+    let mut slowest = Duration::ZERO;
+    let mut during = 0;
+    while !copier.is_finished() {
+        let t0 = Instant::now();
+        store.append_logs(vec![log_line(run, 9_999_999)]).unwrap();
+        slowest = slowest.max(t0.elapsed());
+        during += 1;
+    }
+    let (path, took) = copier.join().unwrap();
+    assert!(during > 0, "the copy ended before a write could be tried");
+    assert!(
+        slowest < took,
+        "a write waited for the whole backup: slowest write {slowest:?}, backup {took:?}"
+    );
+
+    // The copy is a store of its own: it passes the check and holds a
+    // consistent count, at least what was there when the backup began.
+    let copy = rusqlite::Connection::open(&path).unwrap();
+    let check: String = copy
+        .query_row("PRAGMA quick_check", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(check, "ok");
+    let copied: i64 = copy
+        .query_row("SELECT COUNT(*) FROM log", [], |r| r.get(0))
+        .unwrap();
+    assert!(
+        copied >= before && copied <= before + during,
+        "{copied} of {before}+{during}"
+    );
+    let version: i64 = copy
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, cereyan_store::latest_schema_version());
+}
+
+#[test]
+fn an_event_window_is_read_by_time_whatever_names_it_filters() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    store
+        .append_events(
+            ["a.one", "a.two", "b.one"]
+                .iter()
+                .map(|n| NewEvent {
+                    name: (*n).into(),
+                    ..Default::default()
+                })
+                .collect(),
+        )
+        .unwrap();
+    let all = store.events_between(&[], 0, i64::MAX, 100).unwrap();
+    assert_eq!(all.len(), 3);
+    let named = store
+        .events_between(&["a.one".to_string()], 0, i64::MAX, 100)
+        .unwrap();
+    assert_eq!(named.len(), 1);
+    let prefixed = store
+        .events_between(&["a.*".to_string()], 0, i64::MAX, 100)
+        .unwrap();
+    assert_eq!(prefixed.len(), 2);
+    assert!(store
+        .events_between(&["a.one".to_string()], 0, 1, 100)
+        .unwrap()
+        .is_empty());
+
+    // A name prefix in the events list matches by range.
+    let page = store
+        .query_events(&cereyan_store::EventFilter {
+            name: Some("a.*".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(page.items.len(), 2);
+    let none = store
+        .query_events(&cereyan_store::EventFilter {
+            name: Some("c.*".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(none.items.is_empty());
 }

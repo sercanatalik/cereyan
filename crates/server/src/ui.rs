@@ -33,7 +33,12 @@ pub async fn serve(State(state): State<Arc<AppState>>, uri: Uri) -> Response {
                     (header::CONTENT_TYPE, mime.as_ref().to_string()),
                     (header::CACHE_CONTROL, cache.to_string()),
                 ],
-                file.data.into_owned(),
+                // The embedded bytes themselves when they are borrowed, which
+                // they are in a release build: no copy of the file per request.
+                match file.data {
+                    std::borrow::Cow::Borrowed(bytes) => axum::body::Bytes::from_static(bytes),
+                    std::borrow::Cow::Owned(bytes) => axum::body::Bytes::from(bytes),
+                },
             )
                 .into_response()
         }

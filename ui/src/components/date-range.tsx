@@ -11,8 +11,18 @@ const PRESETS = [
 
 export type RangePreset = (typeof PRESETS)[number]["key"];
 
-/** The start of a preset's window in microseconds, or `undefined` for all time. */
-export function rangeStart(preset: RangePreset, now = Date.now()): number | undefined {
+/** The time now, to the minute: the same value however often a page renders within it. */
+export const thisMinute = () => Math.floor(Date.now() / 60_000) * 60_000;
+
+/**
+ * The start of a preset's window in microseconds, or `undefined` for all time.
+ *
+ * Counted back from the current minute, not the current millisecond. A page
+ * puts this in a query key, and a start that differs on every render made
+ * every render a new query: the list was fetched again, and emptied while it
+ * was, each time anything else on the page updated.
+ */
+export function rangeStart(preset: RangePreset, now = thisMinute()): number | undefined {
   const hours = PRESETS.find((p) => p.key === preset)?.hours;
   return hours == null ? undefined : (now - hours * 3_600_000) * 1000;
 }

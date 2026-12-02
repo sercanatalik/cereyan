@@ -73,6 +73,12 @@ pub struct FailedRequest {
     #[serde(default)]
     pub nice: u8,
     pub traceback: String,
+    /// Set by an engine that serves a whole project and keeps running: the
+    /// module's flows are marked with the error, and nothing else happens. The
+    /// engine fails the one run it was given itself; other modules' runs are
+    /// untouched, and the engine is not retired.
+    #[serde(default)]
+    pub module_only: bool,
 }
 
 /// The header an engine carries its lease in.
@@ -118,7 +124,7 @@ fn claim(state: &AppState, run_id: i64) -> ApiResult<i64> {
     };
     let source_hash = state
         .store
-        .get_run(run_id)?
+        .get_run_bare(run_id)?
         .and_then(|r| state.store.get_flow(r.flow_id).ok().flatten())
         .and_then(|f| state.fingerprints.get(&f.source_dir, &f.module));
     Ok(state.store.claim_run(run_id, &host, slot, source_hash)?)
@@ -227,7 +233,7 @@ fn requeue_let_go(state: &Arc<AppState>, run_id: i64, was: cereyan_core::StateTy
         r.engine_pid = None;
         r.engine_id = None;
     });
-    let Ok(Some(run)) = state.store.get_run(run_id) else {
+    let Ok(Some(run)) = state.store.get_run_bare(run_id) else {
         return false;
     };
     let Ok(Some(flow)) = state.store.get_flow(run.flow_id) else {
@@ -240,8 +246,17 @@ fn requeue_let_go(state: &Arc<AppState>, run_id: i64, was: cereyan_core::StateTy
     true
 }
 
+/// The work item for a run, read off the request threads: it is seven reads
+/// of the store, and a resumed run's checkpoints can be large.
 async fn build_work_item(state: &Arc<AppState>, run_id: i64) -> ApiResult<Option<WorkItem>> {
-    let Some(run) = state.store.get_run(run_id)? else {
+    let st = state.clone();
+    tokio::task::spawn_blocking(move || read_work_item(&st, run_id))
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?
+}
+
+fn read_work_item(state: &Arc<AppState>, run_id: i64) -> ApiResult<Option<WorkItem>> {
+    let Some(run) = state.store.get_run_bare(run_id)? else {
         return Ok(None);
     };
     if run.state.is_terminal() {
@@ -287,6 +302,13 @@ async fn build_job_item(
     state: &Arc<AppState>,
     payload: serde_json::Value,
 ) -> ApiResult<Option<WorkItem>> {
+    let st = state.clone();
+    tokio::task::spawn_blocking(move || read_job_item(&st, payload))
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?
+}
+
+fn read_job_item(state: &Arc<AppState>, payload: serde_json::Value) -> ApiResult<Option<WorkItem>> {
     let kind = payload
         .get("kind")
         .and_then(|k| k.as_str())
@@ -538,20 +560,23 @@ pub async fn report(
     headers: axum::http::HeaderMap,
     Json(req): Json<ReportRequest>,
 ) -> ApiResult<Json<ReportResponse>> {
-    check_lease(&state, req.run_id, &headers)?;
     let st = state.clone();
     let run_id = req.run_id;
-    // Track previous task-run states for the counters.
-    let outcome = tokio::task::spawn_blocking(move || st.store.apply_report(run_id, req.events))
-        .await
-        .map_err(|e| ApiError::Internal(e.to_string()))??;
+    // The lease check reads the store, so it runs with the write it guards,
+    // off the threads that serve requests.
+    let outcome = tokio::task::spawn_blocking(move || -> ApiResult<_> {
+        check_lease(&st, run_id, &headers)?;
+        Ok(st.store.apply_report(run_id, req.events)?)
+    })
+    .await
+    .map_err(|e| ApiError::Internal(e.to_string()))??;
     // An event the store would not take is recorded rather than swallowed: a
     // report that disappeared quietly is how a whole execution of a run once
     // went missing from its history.
     if !outcome.rejected.is_empty() {
         let flow_id = state
             .store
-            .get_run(run_id)
+            .get_run_bare(run_id)
             .ok()
             .flatten()
             .map(|r| r.flow_id);
@@ -638,7 +663,11 @@ pub async fn heartbeat(
     headers: axum::http::HeaderMap,
     Json(req): Json<HeartbeatRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    check_lease(&state, req.run_id, &headers)?;
+    let st = state.clone();
+    let run_id = req.run_id;
+    tokio::task::spawn_blocking(move || check_lease(&st, run_id, &headers))
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))??;
     Ok(match state.index.heartbeat(req.run_id) {
         Some(cancel) => Json(serde_json::json!({"cancel": cancel, "active": true})),
         None => Json(serde_json::json!({"cancel": false, "active": false})),
@@ -670,7 +699,11 @@ pub async fn failed(
         );
         return Ok(Json(json!({"failed": 0, "worker": worker_id})));
     }
-    let runs = state.supervisor.take_queued_for_key(&key, &req.engine_id);
+    let runs = if req.module_only {
+        Vec::new()
+    } else {
+        state.supervisor.take_queued_for_key(&key, &req.engine_id)
+    };
     let summary = req
         .traceback
         .lines()
@@ -795,7 +828,7 @@ pub async fn local_path(
 ) -> ApiResult<axum::http::StatusCode> {
     let st = state.clone();
     tokio::task::spawn_blocking(move || -> ApiResult<()> {
-        let Some(run) = st.store.get_run(body.run_id)? else {
+        let Some(run) = st.store.get_run_bare(body.run_id)? else {
             return Ok(());
         };
         let _ = st.record_engine_event(

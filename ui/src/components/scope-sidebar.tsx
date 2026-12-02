@@ -2,6 +2,7 @@
  * The project scope: every project, and under each its groups. Picking one sets
  * the scope, a project and a group within it, for the whole UI.
  */
+
 import { useQuery } from "@tanstack/react-query";
 import { useNavigate, useRouterState } from "@tanstack/react-router";
 import { Check, ChevronsUpDown, GitMerge, LayoutGrid } from "lucide-react";
@@ -42,6 +43,8 @@ function useScopeControl() {
   const project = linked.project ?? scope;
   const group = linked.group ?? (project === scope ? scopeGroup : "");
   const navigate = useNavigate();
+  // The whole list, not the names: the picker draws each project's last
+  // states and marks groups that have dependencies.
   const flows = useQuery({ queryKey: ["flows"], queryFn: async () => unwrap(await api.GET("/api/flows")) });
   const pick = (p: string, g = "") => {
     setScope(p, g);

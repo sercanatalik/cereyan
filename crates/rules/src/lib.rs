@@ -263,7 +263,71 @@ pub fn template_context(event: &Event, ctx: &RunContext) -> Value {
 /// Evaluate a rule's `condition` against a template context. Undefined values
 /// are false rather than errors, so `result.approved` on a run without a
 /// result is a quiet no.
+/// Conditions compiled so far, by their text. A condition is evaluated for
+/// every event its rule matches, and compiling it each time was most of the
+/// cost. A compiled expression borrows its environment, so each is kept as a
+/// template of the environment that answers `1` when the expression is true:
+/// an `if` tests a value the way `Value::is_true` does.
+struct Conditions {
+    env: Environment<'static>,
+    /// The template's name, or why the expression does not compile.
+    known: HashMap<String, Result<String, String>>,
+}
+
+/// More distinct conditions than any rule set has; past it the cache starts over.
+const CONDITIONS_KEPT: usize = 1024;
+
+static CONDITIONS: std::sync::LazyLock<std::sync::Mutex<Conditions>> =
+    std::sync::LazyLock::new(|| {
+        let mut env = Environment::new();
+        env.set_undefined_behavior(UndefinedBehavior::Lenient);
+        std::sync::Mutex::new(Conditions {
+            env,
+            known: HashMap::new(),
+        })
+    });
+
 pub fn evaluate_condition(expression: &str, context: &Value) -> Result<bool, String> {
+    let mut conditions = CONDITIONS.lock().unwrap_or_else(|e| e.into_inner());
+    if !conditions.known.contains_key(expression) {
+        if conditions.known.len() >= CONDITIONS_KEPT {
+            let mut env = Environment::new();
+            env.set_undefined_behavior(UndefinedBehavior::Lenient);
+            conditions.env = env;
+            conditions.known.clear();
+        }
+        // Compiled as an expression first, so a mistake reads as it always has.
+        let compiled = match conditions.env.compile_expression(expression) {
+            Err(e) => Err(format!("condition: {e}")),
+            Ok(_) => {
+                let name = format!("condition-{}", conditions.known.len());
+                let source = format!("{{% if ({expression}) %}}1{{% endif %}}");
+                conditions
+                    .env
+                    .add_template_owned(name.clone(), source)
+                    .map(|_| name)
+                    .map_err(|e| format!("condition: {e}"))
+            }
+        };
+        conditions.known.insert(expression.to_string(), compiled);
+    }
+    let name = match &conditions.known[expression] {
+        Ok(name) => name.clone(),
+        Err(why) => return Err(why.clone()),
+    };
+    let rendered = conditions
+        .env
+        .get_template(&name)
+        .and_then(|t| t.render(context))
+        .map_err(|e| format!("condition: {e}"))?;
+    Ok(rendered == "1")
+}
+
+/// `evaluate_condition` as it was before conditions were kept: compiled and
+/// evaluated as an expression, every time. The reference the kept form is
+/// tested against.
+#[cfg(test)]
+fn evaluate_condition_uncached(expression: &str, context: &Value) -> Result<bool, String> {
     let mut env = Environment::new();
     env.set_undefined_behavior(UndefinedBehavior::Lenient);
     let expr = env
@@ -1224,6 +1288,67 @@ mod tests {
         assert_eq!(
             check_guards(&never, &event("run.crashed"), &rerun, &st, 1),
             GuardDecision::Fire
+        );
+    }
+
+    /// A kept condition answers as the same text compiled afresh does: over
+    /// the conditions the guides and tests use, values that are present, absent
+    /// and of each kind, and expressions that do not compile or do not evaluate.
+    #[test]
+    fn a_kept_condition_answers_as_a_fresh_one_does() {
+        let contexts = [
+            json!({}),
+            json!({"result": {"approved": true, "rows": 5, "status": "ok", "items": [1, 2]}}),
+            json!({"result": {"approved": false, "rows": 1, "status": "", "items": []}}),
+            json!({"result": null, "loop": {"count": 3}, "run": {"task_counts": {"Failed": 2}}}),
+            json!({"result": "text", "loop": {"count": 0}, "event": {"name": "run.failed"}}),
+        ];
+        let conditions = [
+            "not result.approved",
+            "result.rows > 2",
+            "result.approved",
+            "result.status == 'ok' and result.rows >= 5",
+            "result.items | length > 1",
+            "loop.count < 3",
+            "run.task_counts.Failed > 1",
+            "event.name == 'run.failed' or result.rows",
+            "false",
+            "true",
+            "result",
+            "missing.deeper.still",
+            "1 if result.approved else 0",
+            "result.(",
+            "result.rows >",
+            "result.rows / 0 > 1",
+        ];
+        for condition in conditions {
+            for context in &contexts {
+                // Twice: the first call compiles it, the second finds it kept.
+                for _ in 0..2 {
+                    let kept = evaluate_condition(condition, context);
+                    let fresh = evaluate_condition_uncached(condition, context);
+                    assert_eq!(
+                        kept.is_ok(),
+                        fresh.is_ok(),
+                        "`{condition}` on {context}: {kept:?} against {fresh:?}"
+                    );
+                    if let (Ok(kept), Ok(fresh)) = (&kept, &fresh) {
+                        assert_eq!(kept, fresh, "`{condition}` on {context}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_condition_that_does_not_compile_says_so_each_time() {
+        let first = evaluate_condition("result.(", &json!({})).unwrap_err();
+        let second = evaluate_condition("result.(", &json!({})).unwrap_err();
+        assert!(first.starts_with("condition: "), "{first}");
+        assert_eq!(first, second);
+        assert_eq!(
+            first,
+            evaluate_condition_uncached("result.(", &json!({})).unwrap_err()
         );
     }
 }

@@ -289,6 +289,15 @@ beforeEach(() => {
           created_at: 1,
         },
       ]);
+    if (p === "/api/flows/names")
+      return json(
+        [FLOW, REVIEWER_FLOW].map((f: any) => ({
+          id: f.id,
+          project: f.project,
+          name: f.name,
+          group: f.group ?? f.project,
+        })),
+      );
     if (p === "/api/flows") return json([FLOW, REVIEWER_FLOW]);
     if (p === "/api/flows/42") return json(FLOW);
     if (p === "/api/flows/43") return json(REVIEWER_FLOW);
