@@ -117,7 +117,8 @@ def _project(value):
     """Compare content, not a release's field list: optional fields left at None are
     dropped, so a Pydantic AI release that adds one still matches the recording."""
     if isinstance(value, dict):
-        drop = {"timestamp", "usage", "provider_response_id", "provider_details", "run_id", "conversation_id"}
+        drop = {"timestamp", "request_timestamp", "duration", "usage", "provider_response_id", "provider_details",
+                "run_id", "conversation_id"}
         return {k: _project(v) for k, v in value.items() if k not in drop and v is not None}
     if isinstance(value, list):
         return [_project(v) for v in value]
