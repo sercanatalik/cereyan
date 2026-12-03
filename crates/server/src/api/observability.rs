@@ -61,6 +61,16 @@ pub async fn emit_event(
     State(state): State<Arc<AppState>>,
     Json(body): Json<EmitEventBody>,
 ) -> ApiResult<(StatusCode, Json<Event>)> {
+    Ok((
+        StatusCode::CREATED,
+        Json(emit_event_inner(&state, body).await?),
+    ))
+}
+
+pub(crate) async fn emit_event_inner(
+    state: &Arc<AppState>,
+    body: EmitEventBody,
+) -> ApiResult<Event> {
     if body.name.trim().is_empty() {
         return Err(ApiError::Unprocessable("event name is required".into()));
     }
@@ -94,7 +104,7 @@ pub async fn emit_event(
         .store
         .get_event(id)?
         .ok_or_else(|| ApiError::Internal("event vanished".into()))?;
-    Ok((StatusCode::CREATED, Json(e)))
+    Ok(e)
 }
 
 // ---- rules ----------------------------------------------------------------
@@ -763,13 +773,18 @@ pub async fn delete_variable(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
 ) -> ApiResult<StatusCode> {
-    if !state.store.delete_variable(&name)? {
+    delete_variable_inner(&state, &name)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) fn delete_variable_inner(state: &Arc<AppState>, name: &str) -> ApiResult<()> {
+    if !state.store.delete_variable(name)? {
         return Err(ApiError::NotFound("variable not found".into()));
     }
     state.stream.publish(
         "variable.updated",
-        name.clone(),
+        name.to_string(),
         json!({"name": name, "deleted": true}),
     );
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
 }

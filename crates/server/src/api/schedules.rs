@@ -482,6 +482,10 @@ pub async fn join_now(
     State(state): State<Arc<AppState>>,
     Path(sid): Path<i64>,
 ) -> ApiResult<Json<ScheduleRow>> {
+    Ok(Json(join_now_inner(&state, sid).await?))
+}
+
+pub(crate) async fn join_now_inner(state: &Arc<AppState>, sid: i64) -> ApiResult<ScheduleRow> {
     state
         .store
         .get_schedule(sid)?
@@ -495,7 +499,7 @@ pub async fn join_now(
         .store
         .get_schedule(sid)?
         .ok_or_else(|| ApiError::NotFound("schedule not found".into()))?;
-    Ok(Json(decorate(&state, row)))
+    Ok(decorate(state, row))
 }
 
 #[derive(Deserialize, utoipa::IntoParams)]
@@ -556,6 +560,20 @@ pub async fn upcoming_runs(
     Path(id): Path<i64>,
     Query(q): Query<UpcomingQuery>,
 ) -> ApiResult<Json<Vec<UpcomingItem>>> {
+    Ok(Json(upcoming_runs_inner(
+        &state,
+        id,
+        q.projected.unwrap_or(0),
+    )?))
+}
+
+/// A flow's runs created for later, and `projected` fires of each active
+/// schedule past them, in time order.
+pub(crate) fn upcoming_runs_inner(
+    state: &Arc<AppState>,
+    id: i64,
+    projected: usize,
+) -> ApiResult<Vec<UpcomingItem>> {
     let now = now_micros();
     let page = state.store.list_runs(&ListRunsFilter {
         flow_id: Some(id),
@@ -598,7 +616,7 @@ pub async fn upcoming_runs(
             projected: false,
         })));
     }
-    let count = q.projected.unwrap_or(0).min(scheduler::LOOKAHEAD_MAX);
+    let count = projected.min(scheduler::LOOKAHEAD_MAX);
     if count > 0 {
         for row in state
             .scheduler
@@ -621,7 +639,7 @@ pub async fn upcoming_runs(
         }
         out.sort_by_key(UpcomingItem::scheduled_time);
     }
-    Ok(Json(out))
+    Ok(out)
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -680,6 +698,14 @@ pub async fn add_skips(
     Path(sid): Path<i64>,
     Json(body): Json<SkipBody>,
 ) -> ApiResult<Json<SkipResponse>> {
+    Ok(Json(add_skips_inner(&state, sid, body).await?))
+}
+
+pub(crate) async fn add_skips_inner(
+    state: &Arc<AppState>,
+    sid: i64,
+    body: SkipBody,
+) -> ApiResult<SkipResponse> {
     let row = state
         .store
         .get_schedule(sid)?
@@ -707,7 +733,7 @@ pub async fn add_skips(
     .map_err(|e| ApiError::Internal(e.to_string()))?
     .map_err(ApiError::Unprocessable)?;
     let downstream = match state.store.get_flow(row.flow_id)? {
-        Some(flow) => downstream_of(&state, &flow)?
+        Some(flow) => downstream_of(state, &flow)?
             .into_iter()
             .map(|f| DownstreamSkip {
                 flow: f.name,
@@ -721,11 +747,11 @@ pub async fn add_skips(
         .store
         .get_schedule(sid)?
         .ok_or_else(|| ApiError::NotFound("schedule not found".into()))?;
-    Ok(Json(SkipResponse {
-        schedule: decorate(&state, row),
+    Ok(SkipResponse {
+        schedule: decorate(state, row),
         skipped,
         downstream,
-    }))
+    })
 }
 
 #[utoipa::path(delete, path = "/api/schedules/{sid}/skips/{fire}", params(("sid" = i64, Path), ("fire" = i64, Path, description = "The skipped fire time, in microseconds")), responses((status = 200, body = ScheduleRow), (status = 404), (status = 422)))]
@@ -733,6 +759,14 @@ pub async fn delete_skip(
     State(state): State<Arc<AppState>>,
     Path((sid, fire)): Path<(i64, i64)>,
 ) -> ApiResult<Json<ScheduleRow>> {
+    Ok(Json(delete_skip_inner(&state, sid, fire).await?))
+}
+
+pub(crate) async fn delete_skip_inner(
+    state: &Arc<AppState>,
+    sid: i64,
+    fire: i64,
+) -> ApiResult<ScheduleRow> {
     state
         .store
         .get_schedule(sid)?
@@ -749,7 +783,7 @@ pub async fn delete_skip(
         .store
         .get_schedule(sid)?
         .ok_or_else(|| ApiError::NotFound("schedule not found".into()))?;
-    Ok(Json(decorate(&state, row)))
+    Ok(decorate(state, row))
 }
 
 #[utoipa::path(post, path = "/api/flows/{id}/pause", params(("id" = i64, Path)), responses((status = 200, description = "All schedules paused")))]

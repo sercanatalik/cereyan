@@ -5,7 +5,7 @@
 The `cereyan` command. Every subcommand accepts the global options first, for example `cereyan --home /tmp/h run pipeline.py:etl`.
 
 ```text
-cereyan [-h] [--home HOME] [--token CLIENT_TOKEN] {run,serve,worker,check,backup,backfill,retry,pause,resume,mcp,runs,engines} ...
+cereyan [-h] [--home HOME] [--token CLIENT_TOKEN] {run,serve,worker,check,backup,backfill,retry,pause,resume,mcp,skill,runs,engines} ...
 ```
 
 ## Global options
@@ -186,6 +186,29 @@ cereyan mcp [-h] [--url URL] [--socket SOCKET]
 |---|---|
 | `--url` `URL` | server URL (default: from server.json). |
 | `--socket` `SOCKET` | Unix socket path of the server. |
+
+## `cereyan skill`
+
+```text
+cereyan skill [-h] {show,install} ...
+```
+
+### `cereyan skill show`
+
+```text
+cereyan skill show [-h]
+```
+
+### `cereyan skill install`
+
+```text
+cereyan skill install [-h] [--dir DIR] [--force]
+```
+
+| Option | Meaning |
+|---|---|
+| `--dir` `DIR` | skills directory to write into (default: .claude/skills under the working directory). |
+| `--force` | replace a skill file whose content differs from the shipped one. |
 
 ## `cereyan runs`
 

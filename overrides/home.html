@@ -221,13 +221,16 @@
     <section class="cy-section cy-cards">
       <div class="cy-card">
         <h3>Agents read the same store you do.</h3>
-        <p>A built-in MCP server exposes runs, logs, states and actions as tools, so an assistant
-        can diagnose a failure without a scraping layer. The whole site is published as one file
-        for retrieval too.</p>
+        <p>A built-in MCP server exposes 44 tools: start and follow runs, read a log from its end,
+        explain a failure, say why a run is not starting, rerun from the failure, backfill and
+        manage schedules. Connect with <code>claude mcp add cereyan -- cereyan mcp</code>, then
+        <code>cereyan skill install</code> gives the assistant the operating guide that ships in
+        the wheel. The whole site is published as one file for retrieval too.</p>
         <p class="cy-card__links">
+          <a href="{{ 'guides/ai-assistants/' | url }}">Set up an assistant</a>
+          <a href="{{ 'reference/mcp/' | url }}">MCP reference</a>
           <a href="{{ 'llms.txt' | url }}">llms.txt</a>
           <a href="{{ 'llms-full.txt' | url }}">llms-full.txt</a>
-          <a href="{{ 'reference/mcp/' | url }}">MCP reference</a>
         </p>
       </div>
       <div class="cy-card">

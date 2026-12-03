@@ -1616,19 +1616,28 @@ pub async fn send_message(
     Path((id, topic)): Path<(i64, String)>,
     Json(body): Json<MessageBody>,
 ) -> ApiResult<Json<Run>> {
+    Ok(Json(
+        send_message_inner(&state, id, topic, body.payload).await?,
+    ))
+}
+
+pub(crate) async fn send_message_inner(
+    state: &Arc<AppState>,
+    id: i64,
+    topic: String,
+    payload: Value,
+) -> ApiResult<Run> {
     // A run Paused waiting for exactly this topic resumes with the payload;
     // otherwise the message is queued for its `receive`.
     let st = state.clone();
     let delivered = tokio::task::spawn_blocking(move || {
-        crate::waits::deliver_message(&st, id, &topic, body.payload)
+        crate::waits::deliver_message(&st, id, &topic, payload)
     })
     .await
     .map_err(|e| ApiError::Internal(e.to_string()))??;
     match delivered {
-        crate::waits::Delivered::Queued(run) => Ok(Json(*run)),
-        crate::waits::Delivered::Woke(crate::waits::Woke::Done(result)) => {
-            Ok(Json(resumed(result)?))
-        }
+        crate::waits::Delivered::Queued(run) => Ok(*run),
+        crate::waits::Delivered::Woke(crate::waits::Woke::Done(result)) => Ok(resumed(result)?),
         crate::waits::Delivered::Woke(crate::waits::Woke::Moved(run)) => Err(not_paused(&run)),
     }
 }

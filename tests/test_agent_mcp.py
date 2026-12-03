@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -194,9 +195,51 @@ def _response_keys(srv):
     keys["edit_schedule"] = {"default": _keys(call(srv, "edit_schedule", schedule_id=made_id, interval=43200))}
     keys["delete_schedule"] = {"default": _keys(call(srv, "delete_schedule", schedule_id=made_id))}
 
+    waiting = call(srv, "run_flow", flow="ask")["data"]["run"]
+    srv.wait_run(waiting["id"], until=lambda r: r["state"]["type"] == "Paused")
+    keys["list_waiting_runs"] = {"default": _keys(call(srv, "list_waiting_runs"))}
+    keys["send_message"] = {"default": _keys(call(srv, "send_message", run_id=waiting["id"], topic="note", payload={"n": 1}))}
+    keys["pause_scheduler"] = {"default": _keys(call(srv, "pause_scheduler", reason="snapshot"))}
+    keys["resume_scheduler"] = {"default": _keys(call(srv, "resume_scheduler"))}
+    keys["list_workers"] = {"default": _keys(call(srv, "list_workers"))}
+
     keys["set_variable"] = {"default": _keys(call(srv, "set_variable", name="snapshot", value="v"))}
     call(srv, "set_variable", name="snapshot_secret", value="hidden", secret=True)
     keys["list_variables"] = {"default": _keys(call(srv, "list_variables"))}
+    keys["delete_variable"] = {"default": _keys(call(srv, "delete_variable", name="snapshot"))}
+
+    keys["queue_status"] = {"default": _keys(call(srv, "queue_status"))}
+    task_run = call(srv, "get_run", run_id=started["data"]["run"]["id"])["data"]["task_runs"][0]
+    keys["get_task_run"] = {"default": _keys(call(srv, "get_task_run", task_run_id=task_run["id"]))}
+    rule = srv.client._request("POST", "/api/rules", body={
+        "name": "snapshot", "when": {"events": ["snapshot.ready"]}, "do": [{"kind": "run_flow", "flow": "etl"}], "once": "never",
+    })
+    keys["emit_event"] = {"default": _keys(call(srv, "emit_event", name="snapshot.ready", payload={"n": 1}))}
+    fired = None
+    for _ in range(100):
+        fired = call(srv, "list_rule_firings", rule_id=rule["id"])
+        if fired["data"]["firings"]:
+            break
+        time.sleep(0.05)
+    keys["list_rule_firings"] = {"default": _keys(fired)}
+
+    nightly = call(srv, "list_schedules", flow="nightly")["data"]["schedules"][0]
+    upcoming = call(srv, "list_upcoming_runs", flow="nightly", fires=2)
+    keys["list_upcoming_runs"] = {"default": _keys(upcoming)}
+    fire = upcoming["data"]["upcoming"][0]["scheduled_time"]
+    keys["skip_schedule_fires"] = {"default": _keys(call(srv, "skip_schedule_fires", schedule_id=nightly["id"], fires=[fire]))}
+    keys["unskip_schedule_fire"] = {"default": _keys(call(srv, "unskip_schedule_fire", schedule_id=nightly["id"], fire=fire))}
+
+    loop = call(srv, "create_schedule", flow="etl", kind="continuous", delay=3600)["data"]["schedule"]
+    # Its first run starts at once; the tool applies once the next one is waiting out the delay.
+    joined = None
+    for _ in range(400):
+        joined = call(srv, "run_schedule_now", schedule_id=loop["id"])
+        if not joined["isError"]:
+            break
+        time.sleep(0.05)
+    keys["run_schedule_now"] = {"default": _keys(joined)}
+    call(srv, "delete_schedule", schedule_id=loop["id"])
     return {name: keys[name] for name in sorted(keys)}
 
 
@@ -213,11 +256,10 @@ def test_mcp_snapshot(agent):
         "resources": rpc(agent, "resources/list")[1]["result"]["resources"],
         "resource_templates": rpc(agent, "resources/templates/list")[1]["result"]["resourceTemplates"],
         "prompts": rpc(agent, "prompts/list")[1]["result"]["prompts"],
-        # Rendered with a placeholder id, so the page can show what the model is actually told.
+        # Rendered with placeholder arguments, so the page can show what the model is actually told.
         "prompt_messages": {
-            "diagnose_run": rpc(agent, "prompts/get", {"name": "diagnose_run", "arguments": {"run_id": "<run_id>"}})[1][
-                "result"
-            ]["messages"],
+            p["name"]: rpc(agent, "prompts/get", {"name": p["name"], "arguments": {a["name"]: f"<{a['name']}>" for a in p["arguments"]}})[1]["result"]["messages"]
+            for p in rpc(agent, "prompts/list")[1]["result"]["prompts"]
         },
         "response_keys": _response_keys(agent),
     }
@@ -452,7 +494,7 @@ def test_new_read_tools_and_rerun(agent, tmp_path):
 
 def test_prompts(agent):
     names = [p["name"] for p in rpc(agent, "prompts/list")[1]["result"]["prompts"]]
-    assert names == ["diagnose_run", "health_check", "plan_backfill"]
+    assert names == ["diagnose_run", "unstick_run", "health_check", "plan_backfill"]
     text = rpc(agent, "prompts/get", {"name": "health_check"})[1]["result"]["messages"][0]["content"]["text"]
     assert "server_health" in text and "list_runs" in text and "list_schedules" in text
     plan = rpc(agent, "prompts/get", {"name": "plan_backfill", "arguments": {"flow": "etl", "parameter": "day", "start": "2026-01-01", "end": "2026-01-31"}})
@@ -479,10 +521,27 @@ def test_read_only_mode(isolated_home, tmp_path):
     try:
         status, body = rpc(srv, "initialize", {"clientInfo": {"name": "ro"}})
         assert status == 200 and "read-only" in body["result"]["instructions"]
+        instructions = body["result"]["instructions"]
+        assert "cereyan://guide" in instructions and len(instructions) <= 1200
+        with open(SNAPSHOT) as fh:
+            changing = [t["name"] for t in json.load(fh)["tools"] if not t["annotations"]["readOnlyHint"]]
+        assert len(changing) > 15 and not [name for name in changing if name in _words(instructions)]
+        assert not _unknown_names(instructions, _known_names(srv))
+        guide = rpc(srv, "resources/read", {"uri": "cereyan://guide"})[1]["result"]["contents"][0]["text"]
+        note, _, rest = guide.partition("\n\n")
+        assert note.startswith("> ") and "read-only" in note and rest == _skill_body()
         tools = tool_map(srv)
         assert all(t["annotations"]["readOnlyHint"] for t in tools.values())
         assert "list_runs" in tools and "server_health" in tools
         assert not {"run_flow", "cancel_run", "set_variable", "rerun_run"} & set(tools)
+        assert {"queue_status", "list_upcoming_runs", "list_rule_firings", "get_task_run"} <= set(tools)
+        changing = ["run_schedule_now", "skip_schedule_fires", "unskip_schedule_fire", "emit_event", "delete_variable"]
+        assert not set(changing) & set(tools)
+        for name, arguments in zip(changing, [{"schedule_id": 1}, {"schedule_id": 1, "next": 1}, {"schedule_id": 1, "fire": 1}, {"name": "ro.event"}, {"name": "x"}]):
+            refused = call(srv, name, **arguments)
+            assert refused["isError"] is True and "read-only" in refused["data"], name
+        assert call(srv, "list_events", name="ro.event")["data"]["events"] == []
+        assert call(srv, "queue_status")["isError"] is False
         assert not any(name.startswith("flow__") for name in tools)
         refused = call(srv, "run_flow", flow="etl")
         assert refused["isError"] is True and "read-only" in refused["data"]
@@ -540,3 +599,421 @@ def test_backfill_values_and_missing_only_dry_run(agent):
     srv.wait_run(done["id"])
     plan = call(srv, "backfill", flow="etl", parameter="day", values=["2026-05-01", "2026-05-02"], missing_only=True)["data"]
     assert plan["runs"] == 1
+
+
+OPS = '''
+from cereyan import App, Continuous, Cron, Interval, get_run_logger, task, wait_for_input
+import time
+
+app = App("ops")
+
+@app.flow
+def chatty(n: int = 1200):
+    log = get_run_logger()
+    for i in range(n):
+        log.info("line %d", i)
+
+@app.flow
+def noisy(n: int = 1100):
+    log = get_run_logger()
+    for i in range(n):
+        log.warning("warn %d", i)
+    log.error("the last straw")
+    raise RuntimeError("noisy failed")
+
+@task
+def crack():
+    get_run_logger().warning("about to crack")
+    raise ValueError("cracked")
+
+@app.flow
+def brittle():
+    crack()
+
+@app.flow
+def ask():
+    return wait_for_input("Go?")
+
+@app.flow
+def twin():
+    return "ops"
+
+@app.flow(name="load v2.1", mcp_tool=True)
+def load(n: int = 1):
+    return n
+
+@app.flow(name="a b", mcp_tool=True)
+def a_space():
+    return "space"
+
+@app.flow(name="a.b", mcp_tool=True)
+def a_dot():
+    return "dot"
+
+@app.flow(max_concurrent=1)
+def single(seconds: float = 0.0):
+    time.sleep(seconds)
+
+@app.flow(schedule=Continuous(delay="1h"))
+def looping():
+    return "ok"
+
+@app.flow(schedule=Cron("0 3 * * *", timezone="UTC"))
+def daily():
+    return "ok"
+'''
+
+OTHER = '''
+from cereyan import App
+
+app = App("other")
+
+@app.flow
+def twin():
+    return "other"
+'''
+
+
+def _serve(isolated_home, d, env=None):
+    from cereyan import engine
+    from cereyan.client import Client
+
+    engine.close_store()
+    srv = ServerProcess(str(isolated_home), str(d), env={"CEREYAN_TOKEN": TOKEN, **(env or {})})
+    srv.client = Client(srv.info["url"], token=TOKEN)
+    srv.session = None
+    srv.counter = 0
+    return srv
+
+
+@pytest.fixture
+def ops(isolated_home, tmp_path):
+    d = tmp_path / "ops"
+    d.mkdir()
+    (d / "ops.py").write_text(OPS)
+    (d / "other.py").write_text(OTHER)
+    srv = _serve(isolated_home, d)
+    try:
+        yield srv
+    finally:
+        srv.stop()
+
+
+def test_a_returned_cursor_continues_the_list(ops):
+    ids = []
+    for _ in range(5):
+        run = call(ops, "run_flow", flow="twin", project="ops")["data"]["run"]
+        ops.wait_run(run["id"])
+        ids.append(run["id"])
+    newest_first = ids[::-1]
+    first = call(ops, "list_runs", flow="twin", limit=2)["data"]
+    assert [r["id"] for r in first["runs"]] == newest_first[:2] and first["next_cursor"] is not None
+    second = call(ops, "list_runs", flow="twin", limit=2, cursor=first["next_cursor"])["data"]
+    assert [r["id"] for r in second["runs"]] == newest_first[2:4]
+    # The cursor is accepted as text too, which is what its schema's string form is for.
+    last = call(ops, "list_runs", flow="twin", limit=2, cursor=str(second["next_cursor"]))["data"]
+    assert [r["id"] for r in last["runs"]] == newest_first[4:] and last["next_cursor"] is None
+    bad = call(ops, "list_runs", cursor="abc")
+    assert bad["isError"] and "cursor" in bad["data"]
+
+    events = call(ops, "list_events", name="run.completed", limit=2)["data"]
+    more = call(ops, "list_events", name="run.completed", limit=2, cursor=events["next_cursor"])["data"]
+    seen = [e["id"] for e in events["events"]] + [e["id"] for e in more["events"]]
+    assert len(seen) == 4 and len(set(seen)) == 4
+
+
+def test_run_logs_reads_a_log_from_its_end(ops):
+    run = call(ops, "run_flow", flow="chatty")["data"]["run"]
+    ops.wait_run(run["id"])
+    tail = call(ops, "run_logs", run_id=run["id"], order="desc", limit=100, search="line ")["data"]
+    assert tail["total"] == 1200 and tail["next_cursor"] is not None
+    assert [l["message"] for l in tail["logs"]] == [f"line {i}" for i in range(1199, 1099, -1)]
+    older = call(ops, "run_logs", run_id=run["id"], order="desc", limit=100, search="line ", cursor=tail["next_cursor"])["data"]
+    assert [l["message"] for l in older["logs"]] == [f"line {i}" for i in range(1099, 999, -1)]
+    assert "total" not in older
+    # Without order the log is read from its start, as before, and its cursor goes forward.
+    head = call(ops, "run_logs", run_id=run["id"], limit=3, search="line ")["data"]
+    assert [l["message"] for l in head["logs"]] == ["line 0", "line 1", "line 2"]
+    nxt = call(ops, "run_logs", run_id=run["id"], limit=3, search="line ", cursor=head["next_cursor"])["data"]
+    assert [l["message"] for l in nxt["logs"]] == ["line 3", "line 4", "line 5"]
+    bad = call(ops, "run_logs", run_id=run["id"], order="sideways")
+    assert bad["isError"] and "order" in bad["data"]
+
+
+def test_run_logs_of_one_task_run(ops):
+    run = call(ops, "run_flow", flow="brittle")["data"]["run"]
+    ops.wait_run(run["id"])
+    task_run = call(ops, "get_run", run_id=run["id"])["data"]["task_runs"][0]
+    lines = call(ops, "run_logs", run_id=run["id"], task_run_id=task_run["id"])["data"]["logs"]
+    assert lines and all(l["task_run_id"] == task_run["id"] for l in lines)
+    assert any("about to crack" in l["message"] for l in lines)
+    assert len(lines) < len(call(ops, "run_logs", run_id=run["id"])["data"]["logs"])
+
+
+def test_explain_failure_returns_the_latest_problems(ops):
+    run = call(ops, "run_flow", flow="noisy")["data"]["run"]
+    ops.wait_run(run["id"])
+    logs = call(ops, "explain_failure", run_id=run["id"])["data"]["error_logs"]
+    assert len(logs) == 50
+    assert [l["id"] for l in logs] == sorted(l["id"] for l in logs)
+    messages = [l["message"] for l in logs]
+    assert any("the last straw" in m for m in messages) and "warn 0" not in messages
+
+
+def test_waiting_runs_name_their_flow(ops):
+    run = call(ops, "run_flow", flow="ask")["data"]["run"]
+    ops.wait_run(run["id"], until=lambda r: r["state"]["type"] == "Paused")
+    waiting = call(ops, "list_waiting_runs")["data"]["runs"]
+    assert [(w["id"], w["flow"], w["project"], w["name"]) for w in waiting] == [(run["id"], "ask", "ops", run["name"])]
+    assert waiting[0]["pending"]["prompt"] == "Go?"
+
+
+def test_arguments_are_the_ones_the_schema_lists(ops):
+    tools = tool_map(ops)
+    assert "project" in tools["run_flow"]["inputSchema"]["properties"]
+    ambiguous = call(ops, "run_flow", flow="twin")
+    assert ambiguous["isError"]
+    run = call(ops, "run_flow", flow="twin", project="other")["data"]["run"]
+    assert run["project"] == "other"
+    assert ops.wait_run(run["id"])["state"]["type"] == "Completed"
+    before = len(call(ops, "list_runs", flow="twin")["data"]["runs"])
+    stray = call(ops, "run_flow", flow="twin", project="ops", priority=9)
+    assert stray["isError"] and "priority" in stray["data"]
+    assert len(call(ops, "list_runs", flow="twin")["data"]["runs"]) == before
+    assert call(ops, "list_runs", nope=1)["isError"]
+
+
+def test_flow_tool_names_every_client_accepts(ops):
+    import re
+
+    names = [n for n in tool_map(ops) if n.startswith("flow__")]
+    assert len(names) == 3 and all(re.fullmatch(r"[A-Za-z0-9_-]{1,64}", n) for n in names)
+    assert "flow__ops__load_v2_1" in names
+    run = call(ops, "flow__ops__load_v2_1", n=3)["data"]["run"]
+    assert run["flow_name"] == "load v2.1"
+    # `a b` and `a.b` map to one plain name, so each carries a suffix of its own.
+    twins = sorted(n for n in names if n.startswith("flow__ops__a_b_"))
+    assert len(twins) == 2
+    started = {call(ops, n)["data"]["run"]["flow_name"] for n in twins}
+    assert started == {"a b", "a.b"}
+    # The names depend on the flows alone, so a second listing gives the same ones.
+    assert sorted(n for n in tool_map(ops) if n.startswith("flow__ops__a_b_")) == twins
+
+
+def _poll(what, timeout=10.0):
+    """Call `what` until it returns something truthy."""
+    import time
+
+    deadline = time.time() + timeout
+    while True:
+        got = what()
+        if got or time.time() > deadline:
+            return got
+        time.sleep(0.05)
+
+
+def test_queue_status_says_what_holds_a_run(ops):
+    # The continuous schedule's first run passes through the line as the server starts.
+    assert _poll(lambda: call(ops, "queue_status")["data"]["in_line"] == [])
+    empty = call(ops, "queue_status")["data"]
+    assert empty["in_line"] == [] and empty["more"] == 0
+    assert empty["processors"]["count"] >= 1 and empty["processors"]["hosts"][0]["host"] == "server"
+    first = call(ops, "run_flow", flow="single", parameters={"seconds": 4})["data"]["run"]
+    ops.wait_run(first["id"], until=lambda r: r["state"]["type"] == "Running")
+    second = call(ops, "run_flow", flow="single")["data"]["run"]
+    held = _poll(lambda: [l for l in call(ops, "queue_status")["data"]["in_line"] if l["run_id"] == second["id"]])
+    assert held, "the second run never appeared in line"
+    entry = held[0]
+    assert (entry["flow"], entry["project"], entry["can_start"]) == ("single", "ops", False)
+    assert "max_concurrent" in entry["reason"] and entry["waited_seconds"] >= 0
+    running = call(ops, "queue_status")["data"]["running"]
+    assert [r["run_id"] for r in running] == [first["id"]]
+    assert call(ops, "queue_status", limit=1)["data"]["more"] == 0
+    assert ops.wait_run(second["id"])["state"]["type"] == "Completed"
+
+
+def test_upcoming_runs_and_skips(ops):
+    later = call(ops, "run_flow", flow="twin", project="ops", delay_seconds=3600)["data"]["run"]
+    upcoming = call(ops, "list_upcoming_runs", flow="twin", project="ops")["data"]
+    assert (upcoming["flow"], upcoming["project"]) == ("twin", "ops")
+    assert [(u["id"], u["scheduled_time"]) for u in upcoming["upcoming"]] == [(later["id"], later["scheduled_time"])]
+
+    schedule = call(ops, "list_schedules", flow="daily")["data"]["schedules"][0]
+    fires = call(ops, "list_upcoming_runs", flow="daily", fires=3)["data"]["upcoming"]
+    assert fires and not any(f["skipped"] for f in fires)
+    target = fires[0]["scheduled_time"]
+
+    def skipped():
+        return [f["scheduled_time"] for f in call(ops, "list_upcoming_runs", flow="daily", fires=3)["data"]["upcoming"] if f["skipped"]]
+
+    out = call(ops, "skip_schedule_fires", schedule_id=schedule["id"], fires=[target])["data"]
+    assert out["skipped"] == [target] and skipped() == [target]
+    never = call(ops, "skip_schedule_fires", schedule_id=schedule["id"], fires=[target + 1_000_000])
+    assert never["isError"] and skipped() == [target]
+    assert call(ops, "skip_schedule_fires", schedule_id=schedule["id"])["isError"]
+    restored = call(ops, "unskip_schedule_fire", schedule_id=schedule["id"], fire=target)["data"]
+    assert restored["restored"] == target and skipped() == []
+    assert call(ops, "unskip_schedule_fire", schedule_id=schedule["id"], fire=target)["isError"]
+    by_count = call(ops, "skip_schedule_fires", schedule_id=schedule["id"], next=2)["data"]
+    assert len(by_count["skipped"]) == 2 and skipped() == by_count["skipped"]
+    # A continuous schedule has no fire times.
+    loop = call(ops, "list_schedules", flow="looping")["data"]["schedules"][0]
+    assert call(ops, "skip_schedule_fires", schedule_id=loop["id"], next=1)["isError"]
+
+
+def test_run_schedule_now(ops):
+    def loop():
+        return call(ops, "list_schedules", flow="looping")["data"]["schedules"][0]
+
+    def runs():
+        return call(ops, "list_runs", flow="looping", limit=50)["data"]["runs"]
+
+    def completed():
+        return [r for r in runs() if r["state"]["type"] == "Completed"]
+
+    # The loop's first run starts with the server and the next one then waits out the hour:
+    # the tool is refused until that run is waiting, and with it the run completes now.
+    assert _poll(lambda: not call(ops, "run_schedule_now", schedule_id=loop()["id"])["isError"], timeout=20)
+    assert _poll(lambda: len(completed()) >= 2, timeout=20), runs()
+
+    daily = call(ops, "list_schedules", flow="daily")["data"]["schedules"][0]
+    count = len(call(ops, "list_runs", flow="daily", limit=50)["data"]["runs"])
+    refused = call(ops, "run_schedule_now", schedule_id=daily["id"])
+    assert refused["isError"] and "run_flow" in refused["data"]
+    assert len(call(ops, "list_runs", flow="daily", limit=50)["data"]["runs"]) == count
+    assert call(ops, "run_schedule_now", schedule_id=999_999)["isError"]
+
+
+def test_rule_firings_events_and_task_runs(ops):
+    on_failure = ops.client._request("POST", "/api/rules", body={
+        "name": "on-failure", "when": {"events": ["run.failed"], "flows": ["brittle"]},
+        "do": [{"kind": "run_flow", "flow": "daily"}], "once": "never",
+    })
+    on_ready = ops.client._request("POST", "/api/rules", body={
+        "name": "on-ready", "when": {"events": ["orders.ready"]},
+        "do": [{"kind": "run_flow", "flow": "daily"}], "once": "never",
+    })
+    run = call(ops, "run_flow", flow="brittle")["data"]["run"]
+    ops.wait_run(run["id"])
+    firings = _poll(lambda: call(ops, "list_rule_firings", rule_id=on_failure["id"])["data"]["firings"])
+    assert firings and firings[0]["run_id"] == run["id"] and firings[0]["outcomes"]
+    missing = call(ops, "list_rule_firings", rule_id=999_999)
+    assert missing["isError"] and "not found" in missing["data"]
+
+    emitted = call(ops, "emit_event", name="orders.ready", payload={"order": 7}, run_id=run["id"])["data"]["event"]
+    assert emitted["name"] == "orders.ready" and emitted["payload"]["order"] == 7 and emitted["run_id"] == run["id"]
+    listed = call(ops, "list_events", name="orders.ready")["data"]["events"]
+    assert [e["id"] for e in listed] == [emitted["id"]]
+    fired = _poll(lambda: call(ops, "list_rule_firings", rule_id=on_ready["id"])["data"]["firings"])
+    assert fired and fired[0]["event_id"] == emitted["id"]
+    reserved = call(ops, "emit_event", name="run.failed")
+    assert reserved["isError"]
+    assert [e["id"] for e in call(ops, "list_events", name="run.failed")["data"]["events"] if e["run_id"] is None] == []
+
+    task_run = call(ops, "get_run", run_id=run["id"])["data"]["task_runs"][0]
+    got = call(ops, "get_task_run", task_run_id=task_run["id"])["data"]
+    assert got["task_run"]["id"] == task_run["id"] and got["task_run"]["state"]["type"] == "Failed"
+    assert "cracked" in got["task_run"]["state"]["message"]
+    assert any("about to crack" in l["message"] for l in got["logs"])
+    assert call(ops, "get_task_run", task_run_id=999_999)["isError"]
+
+
+def test_delete_variable(ops):
+    call(ops, "set_variable", name="region", value="eu")
+    assert [v["name"] for v in call(ops, "list_variables")["data"]["variables"]] == ["region"]
+    assert call(ops, "delete_variable", name="region")["data"] == {"deleted": True, "name": "region"}
+    assert call(ops, "list_variables")["data"]["variables"] == []
+    gone = call(ops, "delete_variable", name="region")
+    assert gone["isError"] and "not found" in gone["data"]
+    assert tool_map(ops)["delete_variable"]["annotations"] == {"readOnlyHint": False, "destructiveHint": True}
+
+
+def _skill_body():
+    from cereyan.cli import skill_text
+
+    return skill_text().partition("\n---\n")[2].lstrip()
+
+
+def _words(text):
+    import re
+
+    return set(re.findall(r"[a-z]+(?:_[a-z]+)*", text))
+
+
+# Words of a response that the snapshot does not record, because the list that holds them was
+# empty when it was taken (the queue), or that are values rather than keys.
+_FIELD_WORDS = {"can_start", "max_concurrent"}
+
+
+def _known_names(srv):
+    """Every tool this server lists, and every argument and response field of any tool."""
+    with open(SNAPSHOT) as fh:
+        snapshot = json.load(fh)
+    known = set(tool_map(srv)) | _FIELD_WORDS
+    for tool in snapshot["tools"]:
+        known |= set(tool["inputSchema"].get("properties") or {})
+    for variants in snapshot["response_keys"].values():
+        for shape in variants.values():
+            known |= set(shape["keys"])
+            for fields in (shape.get("items") or {}).values():
+                known |= set(fields)
+    return known
+
+
+def _unknown_names(text, known):
+    """The snake_case names in `text` that are no tool, argument or response field."""
+    import re
+
+    return sorted({w for w in re.findall(r"(?<![\w.])[a-z]+(?:_[a-z]+)+(?![\w(])", text) if w not in known})
+
+
+def test_the_guide_is_the_shipped_skill(agent):
+    listed = rpc(agent, "resources/list")[1]["result"]["resources"]
+    assert [r["uri"] for r in listed] == ["cereyan://guide"] and listed[0]["name"] and listed[0]["description"]
+    contents = rpc(agent, "resources/read", {"uri": "cereyan://guide"})[1]["result"]["contents"][0]
+    assert contents["mimeType"] == "text/markdown" and contents["uri"] == "cereyan://guide"
+    assert contents["text"] == _skill_body() and contents["text"].startswith("# Operate cereyan")
+    assert rpc(agent, "resources/read", {"uri": "cereyan://nope"})[1]["error"]["code"] == -32002
+
+
+def test_instructions_orient_the_assistant(agent):
+    instructions = rpc(agent, "initialize", {"clientInfo": {"name": "x"}})[1]["result"]["instructions"]
+    assert len(instructions) <= 1200
+    for name in ["cereyan://guide", "get_run", "explain_failure", "queue_status", "rerun_run", "backfill", "list_schedules", "list_waiting_runs"]:
+        assert name in instructions, name
+    assert "read-only" in instructions and "endpoint is read-only" not in instructions
+
+
+def test_prompts_name_the_tool_that_does_the_job(agent):
+    prompts = rpc(agent, "prompts/list")[1]["result"]["prompts"]
+    assert [p["name"] for p in prompts] == ["diagnose_run", "unstick_run", "health_check", "plan_backfill"]
+    unstick = next(p for p in prompts if p["name"] == "unstick_run")
+    assert unstick["arguments"] == [{"name": "run_id", "description": "The run id", "required": True}]
+
+    def text(name, **arguments):
+        return rpc(agent, "prompts/get", {"name": name, "arguments": arguments})[1]["result"]["messages"][0]["content"]["text"]
+
+    diagnose = text("diagnose_run", run_id="7")
+    assert "explain_failure" in diagnose and "rerun_run" in diagnose and "run_flow" not in diagnose
+    stuck = text("unstick_run", run_id="7")
+    assert "Run 7 " in stuck
+    for name in ["get_run", "queue_status", "list_waiting_runs", "server_health"]:
+        assert name in stuck, name
+
+
+def test_guidance_names_only_what_exists(agent):
+    from cereyan.cli import skill_text
+
+    known = _known_names(agent)
+    tools = set(tool_map(agent))
+    texts = {"skill": skill_text(), "instructions": rpc(agent, "initialize", {"clientInfo": {"name": "x"}})[1]["result"]["instructions"]}
+    for prompt in rpc(agent, "prompts/list")[1]["result"]["prompts"]:
+        arguments = {a["name"]: "1" for a in prompt["arguments"]}
+        got = rpc(agent, "prompts/get", {"name": prompt["name"], "arguments": arguments})
+        texts[f"prompt {prompt['name']}"] = got[1]["result"]["messages"][0]["content"]["text"]
+    for where, body in texts.items():
+        assert _unknown_names(body, known) == [], where
+    # The skill covers the tools an assistant reaches for most; none of these may drop out of it.
+    assert {"explain_failure", "queue_status", "rerun_run", "run_flow", "backfill", "list_waiting_runs", "resume_run", "send_message", "list_schedules"} <= tools & _words(texts["skill"])
+    # A misspelt tool name is caught.
+    assert _unknown_names(texts["skill"].replace("explain_failure", "explain_failur"), known) == ["explain_failur"]

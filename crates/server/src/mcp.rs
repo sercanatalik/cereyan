@@ -23,6 +23,39 @@ use crate::state::AppState;
 
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 const SESSION_HEADER: &str = "mcp-session-id";
+
+/// The operating guide: the skill shipped in the Python package, embedded so
+/// the server and `cereyan skill show` of one release give the same text.
+const SKILL: &str = include_str!("../../../python/cereyan/skills/cereyan-operate/SKILL.md");
+pub const GUIDE_URI: &str = "cereyan://guide";
+
+/// What `initialize` tells the model. Short on purpose: it is in the context
+/// of every session, and the guide holds the rest.
+const INSTRUCTIONS: &str = "cereyan runs Python pipelines on this machine. Read the resource cereyan://guide for how to operate it: what each run state means and which tool applies. In short: list_flows shows what can run, and run_flow starts a run now; a flow needs no schedule. Follow a run with get_run and run_logs. When a run fails, call explain_failure, and once the cause is dealt with, rerun_run with from set to failure. When a run is not starting, call queue_status. backfill creates one run per date and is a dry run until told otherwise. list_schedules shows what recurs, and the create, edit, pause, resume and delete schedule tools manage it. list_waiting_runs shows paused runs; resume_run and send_message answer them. Tools marked read-only change nothing; every other tool takes effect immediately.";
+const INSTRUCTIONS_READ_ONLY: &str = "cereyan runs Python pipelines on this machine. This server's MCP endpoint is read-only: only tools that change nothing are listed, and any other tool call is refused. Read the resource cereyan://guide for what each run state means and how to diagnose a run. In short: list_flows shows what is registered; list_runs, get_run and run_logs follow work; explain_failure diagnoses a failed run and compare_runs sets it against a good one; queue_status says why a run is not starting; list_schedules and list_upcoming_runs show what recurs; list_waiting_runs shows paused runs; server_health covers the engines and workers.";
+
+/// The skill without its front matter, which is for a host's skill loader.
+fn guide_body() -> &'static str {
+    SKILL
+        .strip_prefix("---\n")
+        .and_then(|rest| rest.split_once("\n---\n"))
+        .map_or(SKILL, |(_, body)| body.trim_start())
+}
+
+/// The guide as this server serves it: on a read-only endpoint it opens by
+/// saying which of its tools are not there.
+fn guide(read_only: bool) -> String {
+    if read_only {
+        format!(
+            "> This server's MCP endpoint is read-only. Tools that change state are not \
+             available here, so the steps below that start, cancel, rerun, answer or edit \
+             cannot be carried out on this server.\n\n{}",
+            guide_body()
+        )
+    } else {
+        guide_body().to_string()
+    }
+}
 const SESSION_TTL: Duration = Duration::from_secs(3600);
 const MAX_SESSIONS: usize = 1000;
 
@@ -187,9 +220,9 @@ pub async fn handle_post(
             "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
             "serverInfo": {"name": "cereyan", "version": state.config.version},
             "instructions": if state.config.mcp_read_only {
-                "cereyan runs Python pipelines on this machine. This server's MCP endpoint is read-only: only tools that change nothing are listed, and any other tool call is refused. Use list_flows to see what is registered, list_runs, get_run and run_logs to follow work, explain_failure when a run fails, and server_health for the engines and queue."
+                INSTRUCTIONS_READ_ONLY
             } else {
-                "cereyan runs Python pipelines on this machine. Use list_flows to see what can run, run_flow to start work, get_run and run_logs to follow it, and explain_failure when a run fails. Flows run on demand: a flow needs no schedule, and run_flow is how work usually starts. For work that should recur, list_schedules shows what is scheduled and the create, edit, delete, pause and resume schedule tools manage it. Writes take effect immediately."
+                INSTRUCTIONS
             },
         });
         let mut resp = Json(rpc_result(id, result)).into_response();
@@ -215,9 +248,19 @@ pub async fn handle_post(
                     .iter()
                     .any(|t| t["name"] == name && !is_read_only(t))
                     || name.starts_with("flow__"));
+            // A flow tool's arguments are the flow's parameters, checked against
+            // the flow's own schema when the run is created.
+            let undeclared = tool_list()
+                .iter()
+                .find(|t| t["name"] == name)
+                .and_then(|t| undeclared_argument(t, &args));
             let outcome = if refused {
                 Err(ToolError::Failed(format!(
                     "this server's MCP endpoint is read-only (mcp_read_only): {name} changes state and is not available"
+                )))
+            } else if let Some(key) = undeclared {
+                Err(ToolError::Failed(format!(
+                    "{name} takes no argument {key:?}; see the tool's input schema"
                 )))
             } else {
                 call_tool(&state, &client, user, name, &args).await
@@ -234,7 +277,12 @@ pub async fn handle_post(
                 ),
             }
         }
-        "resources/list" => rpc_result(id, json!({"resources": []})),
+        "resources/list" => rpc_result(
+            id,
+            json!({"resources": [
+                {"uri": GUIDE_URI, "name": "Operating guide", "description": "How to operate cereyan with these tools: what each run state means, diagnosing a failed or stuck run, rerunning, backfilling, schedules, and paused runs", "mimeType": "text/markdown"}
+            ]}),
+        ),
         "resources/templates/list" => rpc_result(
             id,
             json!({"resourceTemplates": [
@@ -244,6 +292,14 @@ pub async fn handle_post(
         ),
         "resources/read" => {
             let uri = params.get("uri").and_then(|u| u.as_str()).unwrap_or("");
+            if uri == GUIDE_URI {
+                let text = guide(state.config.mcp_read_only);
+                return Json(rpc_result(
+                    id,
+                    json!({"contents": [{"uri": uri, "mimeType": "text/markdown", "text": text}]}),
+                ))
+                .into_response();
+            }
             match read_resource(&state, uri) {
                 Ok(text) => rpc_result(
                     id,
@@ -258,6 +314,11 @@ pub async fn handle_post(
                 {
                     "name": "diagnose_run",
                     "description": "Explain why a run failed and what to do about it",
+                    "arguments": [{"name": "run_id", "description": "The run id", "required": true}]
+                },
+                {
+                    "name": "unstick_run",
+                    "description": "Find out why a run is not starting or not progressing, and what to do about it",
                     "arguments": [{"name": "run_id", "description": "The run id", "required": true}]
                 },
                 {
@@ -294,7 +355,13 @@ pub async fn handle_post(
                 "diagnose_run" => {
                     let run_id = arg("run_id");
                     ("Diagnose a failed run", format!(
-                        "Run {run_id} of a cereyan pipeline needs a diagnosis. Call the explain_failure tool with run_id {run_id}, read the failed task runs, the error log lines, and the events, then summarise the root cause in two sentences and suggest one concrete next step (rerun with run_flow, fix the code, or adjust a schedule)."
+                        "Run {run_id} of a cereyan pipeline needs a diagnosis. Call the explain_failure tool with run_id {run_id}, read the failed task runs, the error log lines, and the events, then summarise the root cause in two sentences and suggest one concrete next step: a fix to the code or the data, a change to a schedule, or, once the cause is dealt with, rerun_run with from set to failure so the tasks that completed are not run again."
+                    ))
+                }
+                "unstick_run" => {
+                    let run_id = arg("run_id");
+                    ("Find out why a run is stuck", format!(
+                        "Run {run_id} of a cereyan pipeline is not starting or not progressing. Call get_run with run_id {run_id} and read its state type, state name and scheduled_time. If it has not started (Scheduled or Pending), call queue_status and find the run in in_line: its reason says what holds it, and list_resources or get_backfill gives the detail. If it is Paused, call list_waiting_runs and report the question or the topic it waits for; answer only with what you were given. If it is Running without progress, call run_logs with order desc for its newest lines and server_health for its engine and the workers. Report the cause in two sentences and one concrete next step, and change nothing unless asked."
                     ))
                 }
                 "health_check" => (
@@ -380,30 +447,73 @@ fn is_read_only(descriptor: &Value) -> bool {
         .unwrap_or(false)
 }
 
+/// The longest tool name every MCP client accepts.
+const TOOL_NAME_MAX: usize = 64;
+
+/// `text` with every character a tool name cannot hold replaced by `_`.
 fn tool_name_part(text: &str) -> String {
     text.chars()
-        .map(|c| if c == '/' || c == '-' { '_' } else { c })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 
-/// The `flow__<project>__<name>` tools: one per live flow registered with
-/// `mcp_tool=True`. Two flows that map to one name keep the first.
+fn plain_flow_tool_name(project: &str, name: &str) -> String {
+    format!(
+        "flow__{}__{}",
+        tool_name_part(project),
+        tool_name_part(name)
+    )
+}
+
+/// The tool name of flow `project/name`. A name that fits and that no other
+/// published flow maps to is used as it is. Otherwise it is cut and ends in
+/// eight hex characters of a hash of the flow's own key, so the name depends
+/// on the flow alone and not on which flow registered first.
+fn flow_tool_name(project: &str, name: &str, shared: bool) -> String {
+    use sha2::{Digest, Sha256};
+    let plain = plain_flow_tool_name(project, name);
+    if !shared && plain.len() <= TOOL_NAME_MAX {
+        return plain;
+    }
+    let digest = Sha256::digest(format!("{project}/{name}").as_bytes());
+    let suffix: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
+    let head: String = plain.chars().take(TOOL_NAME_MAX - 9).collect();
+    format!("{head}_{suffix}")
+}
+
+/// The flow tools: one per live flow registered with `mcp_tool=True`, named
+/// `flow__<project>__<name>`. See `flow_tool_name` for names that do not fit
+/// or that two flows would share.
 pub fn flow_tools(state: &AppState) -> Vec<(String, cereyan_core::Flow)> {
+    let published: Vec<cereyan_core::Flow> = state
+        .store
+        .list_flows(None)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|flow| {
+            flow.options
+                .get("mcp_tool")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                && state.is_live(flow.id)
+        })
+        .collect();
+    let mut plain: HashMap<String, usize> = HashMap::new();
+    for flow in &published {
+        *plain
+            .entry(plain_flow_tool_name(&flow.project, &flow.name))
+            .or_default() += 1;
+    }
     let mut out: Vec<(String, cereyan_core::Flow)> = Vec::new();
-    for flow in state.store.list_flows(None).unwrap_or_default() {
-        let published = flow
-            .options
-            .get("mcp_tool")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        if !published || !state.is_live(flow.id) {
-            continue;
-        }
-        let name = format!(
-            "flow__{}__{}",
-            tool_name_part(&flow.project),
-            tool_name_part(&flow.name)
-        );
+    for flow in published {
+        let shared = plain[&plain_flow_tool_name(&flow.project, &flow.name)] > 1;
+        let name = flow_tool_name(&flow.project, &flow.name, shared);
         if out.iter().any(|(n, _)| n == &name) {
             continue;
         }
@@ -462,18 +572,25 @@ pub fn tool_list() -> Vec<Value> {
                 "name": {"type": "string", "description": "Exact run name"},
                 "params": {"type": "string", "description": "Comma-separated key=value pairs the run's parameters must match, e.g. day=2026-09-01; searches the last 30 days unless start bounds are given"},
                 "attributes": {"type": "string", "description": "Comma-separated key=value pairs the run's attributes (set_attributes) must match"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 20}
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 20},
+                "cursor": {"type": ["string", "integer"], "description": "next_cursor of the previous page, to continue after it; keep the other arguments the same"}
             }), &[]),
         read_tool("get_run", "One run with its state, parameters, timing, and task runs. Read-only.",
             json!({"run_id": {"type": "integer"}}), &["run_id"]),
         read_tool("compare_runs", "What changed between two runs: parameters and attributes, duration, each task's state and duration, the first task that diverged, error lines and the failure message new on the second run, and artifact differences. The first run is the baseline. Read-only.",
             json!({"run_id": {"type": "integer", "description": "The baseline, usually the last good run"}, "other_run_id": {"type": "integer", "description": "The run in question"}}), &["run_id", "other_run_id"]),
-        read_tool("run_logs", "Log lines of a run, oldest first. Filter by minimum level (10 debug, 20 info, 30 warning, 40 error) or a search string. Read-only.",
-            json!({"run_id": {"type": "integer"}, "min_level": {"type": "integer"}, "search": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 200}}), &["run_id"]),
+        read_tool("run_logs", "Log lines of a run, oldest first, or newest first with order desc to read a long log from its end. Filter by minimum level (10 debug, 20 info, 30 warning, 40 error), a search string, or one task run. The first page carries total, the number of lines that match. Read-only.",
+            json!({"run_id": {"type": "integer"}, "min_level": {"type": "integer"}, "search": {"type": "string"},
+                   "task_run_id": {"type": "integer", "description": "Only the lines this task run logged"},
+                   "order": {"type": "string", "enum": ["asc", "desc"], "default": "asc", "description": "desc returns the newest lines first, and next_cursor then leads to older ones"},
+                   "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 200},
+                   "cursor": {"type": ["string", "integer"], "description": "next_cursor of the previous page, to continue after it; keep the other arguments the same"}}), &["run_id"]),
         read_tool("list_events", "Recent events (run and task transitions, schedule changes, rule firings, custom events), newest first. Read-only.",
-            json!({"name": {"type": "string", "description": "Exact name or a prefix ending in * such as run.*"}, "run_id": {"type": "integer"}, "flow_id": {"type": "integer"}, "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 50}}), &[]),
+            json!({"name": {"type": "string", "description": "Exact name or a prefix ending in * such as run.*"}, "run_id": {"type": "integer"}, "flow_id": {"type": "integer"}, "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 50},
+                   "cursor": {"type": ["string", "integer"], "description": "next_cursor of the previous page, to continue after it; keep the other arguments the same"}}), &[]),
         read_tool("list_artifacts", "Artifacts across runs, newest first, with their run, flow, and project. Read-only.",
-            json!({"kind": {"type": "string"}, "key": {"type": "string"}, "flow": {"type": "string"}, "project": {"type": "string"}, "run_id": {"type": "integer"}, "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50}}), &[]),
+            json!({"kind": {"type": "string"}, "key": {"type": "string"}, "flow": {"type": "string"}, "project": {"type": "string"}, "run_id": {"type": "integer"}, "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
+                   "cursor": {"type": ["string", "integer"], "description": "next_cursor of the previous page, to continue after it; keep the other arguments the same"}}), &[]),
         read_tool("list_rules", "The rules (reactive and proactive) with their match, actions, guards, and fire counts. Read-only.",
             json!({}), &[]),
         read_tool("list_schedules", "The schedules of one flow or of every flow: the spec, whether it is active, when it next fires, whether it was declared in the flow's code, created in the interface, or created by an agent, and for a continuous schedule its loop state (waiting, in_line, running, or paused). Read-only.",
@@ -481,7 +598,7 @@ pub fn tool_list() -> Vec<Value> {
         read_tool("explain_failure", "Everything needed to diagnose a run in one call: the run, its failed or crashed task runs, the last warning-or-above log lines, and the run's events. Read-only.",
             json!({"run_id": {"type": "integer"}}), &["run_id"]),
         write_tool("run_flow", "Start a run of a flow now, or at a later time with `at` or `delay_seconds`. Creates the run immediately and returns without waiting; follow it with get_run. Parameters are validated against the flow's schema.",
-            json!({"flow": flow_prop, "parameters": {"type": "object", "description": "Flow parameters as JSON"}, "name": {"type": "string", "description": "Optional run name"}, "tags": {"type": "array", "items": {"type": "string"}},
+            json!({"flow": flow_prop, "project": {"type": "string", "description": "The flow's project, when the name exists in several"}, "parameters": {"type": "object", "description": "Flow parameters as JSON"}, "name": {"type": "string", "description": "Optional run name"}, "tags": {"type": "array", "items": {"type": "string"}},
                    "at": {"type": "string", "description": "Start at this time, ISO 8601, instead of now"},
                    "delay_seconds": {"type": "number", "minimum": 0, "description": "Start this many seconds from now; not with at"}}), &["flow"]),
         destructive_tool("cancel_run", "Cancel a run. A queued run is cancelled at once; a running run is asked to stop and killed after the grace period.",
@@ -489,11 +606,12 @@ pub fn tool_list() -> Vec<Value> {
         write_tool("resume_run", "Answer a Paused run's wait_for_input question and schedule its next attempt. The answer can be any JSON.",
             json!({"run_id": {"type": "integer"}, "input": {"description": "The answer, any JSON"}}), &["run_id", "input"]),
         read_tool("list_waiting_runs", "Runs that are Paused waiting for input or a message, with their prompt, topic, and the flow they belong to. Read-only.",
-            json!({"flow": flow_prop, "project": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 50}}), &[]),
+            json!({"flow": flow_prop, "project": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 50},
+                   "cursor": {"type": ["string", "integer"], "description": "next_cursor of the previous page, to continue after it; keep the other arguments the same"}}), &[]),
         write_tool("send_message", "Send a message to a Paused run on a topic. Resumes the run immediately if it is waiting for this topic, or queues the message for the next receive() call. A message to a crashed run reaches the rerun that continues it.",
             json!({"run_id": {"type": "integer"}, "topic": {"type": "string"}, "payload": {"description": "The message payload, any JSON"}}), &["run_id", "topic", "payload"]),
         write_tool("backfill", "Create one run per value of a date or datetime parameter between start and end. Defaults to a dry run that only reports how many runs would be created; pass dry_run false to create them. Can create thousands of runs.",
-            json!({"flow": flow_prop, "parameter": {"type": "string"}, "start": {"type": "string", "description": "YYYY-MM-DD or RFC 3339; not needed with values"}, "end": {"type": "string"}, "interval": {"type": "string", "description": "Seconds or a duration such as 1d or 12h (default 1d)"}, "concurrency": {"type": "integer", "default": 1}, "extra_parameters": {"type": "object"}, "reverse": {"type": "boolean"},
+            json!({"flow": flow_prop, "project": {"type": "string", "description": "The flow's project, when the name exists in several"}, "parameter": {"type": "string"}, "start": {"type": "string", "description": "YYYY-MM-DD or RFC 3339; not needed with values"}, "end": {"type": "string"}, "interval": {"type": "string", "description": "Seconds or a duration such as 1d or 12h (default 1d)"}, "concurrency": {"type": "integer", "default": 1}, "extra_parameters": {"type": "object"}, "reverse": {"type": "boolean"},
                    "values": {"type": "array", "items": {"type": "string"}, "description": "Explicit parameter values instead of a range"},
                    "missing_only": {"type": "boolean", "description": "Leave out values whose latest run completed"},
                    "force": {"type": "boolean", "description": "Restate: the runs ignore targets, caches, checkpoints and bulk_complete"},
@@ -555,7 +673,7 @@ pub fn tool_list() -> Vec<Value> {
             json!({}), &[]),
         read_tool("list_variables", "Every variable's name, tags, and timestamps; the value only when it is not a secret. Read-only.",
             json!({}), &[]),
-        read_tool("list_workers", "The remote workers registered with this server: each one's name, status (online, draining, offline), processors, labels, cereyan version, the modules whose code differs from the server's, and when it was last heard from. Read-only; draining, resizing and forgetting workers is done in the UI or the HTTP API.",
+        read_tool("list_workers", "The remote workers registered with this server: each one's name, status (online, draining, offline), processors, labels, cereyan version, the modules whose code differs from the server's, and when it was last heard from. Draining, resizing and forgetting workers is done in the UI or the HTTP API. Read-only.",
             json!({}), &[]),
         read_tool("list_resources", "Resource totals from [resources] and what is in use. Read-only.",
             json!({}), &[]),
@@ -565,6 +683,29 @@ pub fn tool_list() -> Vec<Value> {
             json!({}), &[]),
         write_tool("rerun_run", "Start a new run of the same flow with the original run's parameters and tags. With `from`, the new run is a retry linked to the original that replays its completed tasks from their checkpoints and executes from the failure, from the start, or from the named task and everything after it. Returns the new run; follow it with get_run.",
             json!({"run_id": {"type": "integer"}, "from": {"type": "string", "description": "failure, start, or a task's dynamic key such as transform-0; omit for a fresh run"}}), &["run_id"]),
+        read_tool("queue_status", "Why a run is not starting: the runs in line in dispatch order, each with how long it has waited and whether it can start or what holds it (a resource, max_concurrent, a backfill's concurrency, or no free processor), what each busy processor is running, and the processors of each host. Read-only.",
+            json!({"limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50, "description": "Runs in line to list; the rest are counted in more"}}), &[]),
+        read_tool("list_upcoming_runs", "A flow's runs already created for a later time and the next fires of its schedules, in time order, each marked when it has been skipped. Times are microseconds since the epoch, the form skip_schedule_fires takes. Read-only.",
+            json!({"flow": flow_prop, "project": {"type": "string"},
+                   "fires": {"type": "integer", "minimum": 0, "maximum": 100, "default": 5, "description": "Fires of each active schedule to list past the runs already created"}}), &["flow"]),
+        read_tool("list_rule_firings", "A rule's recent firings, newest first: when it fired, the event and run that caused it, and the outcome of each action. Rule ids come from list_rules. Read-only.",
+            json!({"rule_id": {"type": "integer"}, "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50}}), &["rule_id"]),
+        read_tool("get_task_run", "One task run with its state and failure message, timing, parents and attempt counts, and the last lines it logged. Task run ids come from get_run. Read-only.",
+            json!({"task_run_id": {"type": "integer"}}), &["task_run_id"]),
+        write_tool("run_schedule_now", "Make a continuous schedule's waiting run join the line now instead of after the rest of its delay. Only for a schedule of kind continuous that is not paused; to run any flow once, use run_flow.",
+            json!({"schedule_id": {"type": "integer"}}), &["schedule_id"]),
+        write_tool("skip_schedule_fires", "Skip fires of a schedule so they do not run: the listed times, or the next N not yet skipped. Times are microseconds since the epoch, as list_upcoming_runs gives them; a past time or one the schedule does not fire at is refused. A continuous schedule has no fire times: pause it instead.",
+            json!({"schedule_id": {"type": "integer"},
+                   "fires": {"type": "array", "items": {"type": "integer"}, "description": "Fire times to skip, microseconds since the epoch"},
+                   "next": {"type": "integer", "minimum": 1, "description": "Skip the next N fires not already skipped instead of listing them"}}), &["schedule_id"]),
+        write_tool("unskip_schedule_fire", "Undo a skip before its fire time, so the schedule runs at that time again.",
+            json!({"schedule_id": {"type": "integer"}, "fire": {"type": "integer", "description": "The skipped fire time, microseconds since the epoch"}}), &["schedule_id", "fire"]),
+        write_tool("emit_event", "Record a custom event so the rules that match it fire. The name is yours to choose; names the engine uses, such as run.failed, are refused.",
+            json!({"name": {"type": "string", "description": "Dotted event name such as orders.ready"},
+                   "payload": {"type": "object", "description": "Data a rule's condition and templates can read"},
+                   "run_id": {"type": "integer", "description": "The run the event is about, if any"}}), &["name"]),
+        destructive_tool("delete_variable", "Delete a variable. Flows that read it afterwards get their default or fail.",
+            json!({"name": {"type": "string"}}), &["name"]),
     ]
 }
 
@@ -592,6 +733,31 @@ fn parse_instant(text: &str) -> Result<i64, ToolError> {
     Err(ToolError::Failed(format!(
         "until: cannot parse {text:?} as ISO 8601"
     )))
+}
+
+/// The `cursor` argument: the `next_cursor` a tool returned, as the number it
+/// was or as its text.
+fn arg_cursor(args: &Map<String, Value>) -> Result<Option<i64>, ToolError> {
+    match args.get("cursor") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+            .map(Some)
+            .ok_or_else(|| {
+                ToolError::Failed(
+                    "cursor must be the next_cursor value a previous call returned".into(),
+                )
+            }),
+    }
+}
+
+/// The first argument a built-in tool was sent that its schema does not list.
+fn undeclared_argument(descriptor: &Value, args: &Map<String, Value>) -> Option<String> {
+    let declared = descriptor["inputSchema"]["properties"].as_object();
+    args.keys()
+        .find(|k| !declared.is_some_and(|d| d.contains_key(k.as_str())))
+        .cloned()
 }
 
 fn arg_str(args: &Map<String, Value>, key: &str) -> Option<String> {
@@ -860,6 +1026,7 @@ async fn call_tool(
                     })
                     .unwrap_or_default(),
                 limit: Some(arg_usize(args, "limit", 20, 200)),
+                cursor: arg_cursor(args)?,
                 ..Default::default()
             };
             let page = state.store.list_runs(&filter)?;
@@ -895,17 +1062,36 @@ async fn call_tool(
         }
         "run_logs" => {
             let id = arg_i64(args, "run_id")?;
+            let descending = match arg_str(args, "order").as_deref() {
+                None | Some("asc") => false,
+                Some("desc") => true,
+                Some(other) => {
+                    return Err(ToolError::Failed(format!(
+                        "order must be asc or desc, not {other:?}"
+                    )))
+                }
+            };
+            let cursor = arg_cursor(args)?;
             let page = state.store.logs(&LogFilter {
                 run_id: Some(id),
+                task_run_id: args.get("task_run_id").and_then(|v| v.as_i64()),
                 min_level: args
                     .get("min_level")
                     .and_then(|v| v.as_i64())
                     .map(|v| v as i32),
                 search: arg_str(args, "search"),
                 limit: Some(arg_usize(args, "limit", 200, 1000)),
-                ..Default::default()
+                after_id: cursor.filter(|_| !descending),
+                before_id: cursor.filter(|_| descending),
+                descending,
+                // Counted when the log is asked for from an end, not on every page.
+                count: cursor.is_none(),
             })?;
-            Ok(json!({"logs": page.items, "next_cursor": page.next_cursor}))
+            let mut out = json!({"logs": page.items, "next_cursor": page.next_cursor});
+            if let Some(total) = page.total {
+                out["total"] = json!(total);
+            }
+            Ok(out)
         }
         "list_events" => {
             let page = state.store.query_events(&EventFilter {
@@ -913,6 +1099,7 @@ async fn call_tool(
                 run_id: args.get("run_id").and_then(|v| v.as_i64()),
                 flow_id: args.get("flow_id").and_then(|v| v.as_i64()),
                 limit: Some(arg_usize(args, "limit", 50, 500)),
+                cursor: arg_cursor(args)?,
                 ..Default::default()
             })?;
             Ok(json!({"events": page.items, "next_cursor": page.next_cursor}))
@@ -927,7 +1114,7 @@ async fn call_tool(
                 run_id: args.get("run_id").and_then(|v| v.as_i64()),
                 task_run_id: None,
                 limit: Some(arg_usize(args, "limit", 50, 200)),
-                after: None,
+                after: arg_cursor(args)?,
             })?;
             Ok(json!({"artifacts": page.items, "next_cursor": page.next_cursor}))
         }
@@ -948,18 +1135,19 @@ async fn call_tool(
                 .into_iter()
                 .filter(|t| matches!(t.state.state_type, StateType::Failed | StateType::Crashed))
                 .collect();
+            // The newest fifty, read from the end of the log and put back in
+            // the order they were logged.
             let mut logs = state
                 .store
                 .logs(&LogFilter {
                     run_id: Some(id),
                     min_level: Some(30),
-                    limit: Some(1000),
+                    limit: Some(50),
+                    descending: true,
                     ..Default::default()
                 })?
                 .items;
-            if logs.len() > 50 {
-                logs = logs.split_off(logs.len() - 50);
-            }
+            logs.reverse();
             let events = state
                 .store
                 .query_events(&EventFilter {
@@ -1051,6 +1239,7 @@ async fn call_tool(
             };
             let mut filter = filter;
             filter.limit = Some(arg_usize(args, "limit", 50, 500));
+            filter.cursor = arg_cursor(args)?;
             let st = state.clone();
             let page = tokio::task::spawn_blocking(move || st.store.list_runs(&filter))
                 .await
@@ -1069,7 +1258,10 @@ async fn call_tool(
                     } else {
                         Value::Null
                     };
-                    json!({"id": r.id, "flow_id": r.flow_id, "state": r.state, "pending": pending})
+                    json!({
+                        "id": r.id, "name": r.name, "flow_id": r.flow_id, "flow": r.flow_name,
+                        "project": r.project, "state": r.state, "pending": pending,
+                    })
                 })
                 .collect();
             // `count` is this page's length; `next_cursor` says whether more follow.
@@ -1080,15 +1272,8 @@ async fn call_tool(
             let topic = arg_str(args, "topic")
                 .ok_or_else(|| ToolError::Failed("topic is required".into()))?;
             let payload = args.get("payload").cloned().unwrap_or(Value::Null);
-            let body = crate::api::runs::MessageBody { payload };
-            let run = crate::api::runs::send_message(
-                axum::extract::State(state.clone()),
-                axum::extract::Path((id, topic)),
-                axum::extract::Json(body),
-            )
-            .await
-            .map_err(|e| ToolError::Failed(format!("{e:?}")))?;
-            Ok(json!({"run": run.0}))
+            let run = runs::send_message_inner(state, id, topic, payload).await?;
+            Ok(json!({"run": run}))
         }
         "backfill" => {
             let name = arg_str(args, "flow")
@@ -1312,6 +1497,174 @@ async fn call_tool(
                 observability::set_variable_inner(state, &vname, &value, &tags, secret).await?;
             Ok(json!({"variable": row}))
         }
+        "queue_status" => {
+            let limit = arg_usize(args, "limit", 50, 200);
+            let view = crate::api::queue::queue_view(state).await?;
+            let listed = view.in_line.len().min(limit);
+            let in_line: Vec<Value> = view
+                .in_line
+                .iter()
+                .take(limit)
+                .map(|l| {
+                    json!({
+                        "run_id": l.run_id, "run_name": l.run_name, "flow": l.flow,
+                        "project": l.project, "trigger": l.trigger, "priority": l.priority,
+                        "position": l.position, "waited_seconds": l.waited_us / 1_000_000,
+                        "can_start": l.can_start, "reason": l.reason,
+                        "overtaken_by": l.overtaken_by,
+                    })
+                })
+                .collect();
+            let running: Vec<Value> = view
+                .processors
+                .items
+                .iter()
+                .filter(|e| e.run_id.is_some())
+                .map(|e| {
+                    json!({
+                        "run_id": e.run_id, "host": e.host, "slot": e.slot, "module": e.module,
+                        "running_seconds": e.since_secs, "running_tasks": e.running_tasks,
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "in_line": in_line,
+                "more": view.more + (view.in_line.len() - listed),
+                "running": running,
+                "processors": {
+                    "count": view.processors.count, "busy": view.processors.busy,
+                    "hosts": view.processors.hosts,
+                },
+                "paused": state.pause(),
+                "as_of": now_micros(),
+            }))
+        }
+        "list_upcoming_runs" => {
+            let name = arg_str(args, "flow")
+                .ok_or_else(|| ToolError::Failed("flow is required".into()))?;
+            let flow = resolve_flow(state, &name, arg_str(args, "project").as_deref())?;
+            let fires = args
+                .get("fires")
+                .and_then(|v| v.as_u64())
+                .map_or(5, |v| v as usize)
+                .min(100);
+            let st = state.clone();
+            let flow_id = flow.id;
+            let upcoming = tokio::task::spawn_blocking(move || {
+                crate::api::schedules::upcoming_runs_inner(&st, flow_id, fires)
+            })
+            .await
+            .map_err(|e| ToolError::Failed(e.to_string()))??;
+            Ok(json!({"flow": flow.name, "project": flow.project, "upcoming": upcoming}))
+        }
+        "list_rule_firings" => {
+            let id = arg_i64(args, "rule_id")?;
+            if !state.rules.all().iter().any(|r| r.id == id) {
+                return Err(ToolError::Failed(format!("rule {id} not found")));
+            }
+            let limit = arg_usize(args, "limit", 50, 200);
+            Ok(json!({"rule_id": id, "firings": state.store.list_firings(id, limit)?}))
+        }
+        "get_task_run" => {
+            let id = arg_i64(args, "task_run_id")?;
+            let task_run = state
+                .store
+                .get_task_run(id)?
+                .ok_or_else(|| ToolError::Failed(format!("task run {id} not found")))?;
+            let mut logs = state
+                .store
+                .logs(&LogFilter {
+                    task_run_id: Some(id),
+                    limit: Some(50),
+                    descending: true,
+                    ..Default::default()
+                })?
+                .items;
+            logs.reverse();
+            Ok(json!({"task_run": task_run, "logs": logs}))
+        }
+        "run_schedule_now" => {
+            let sid = arg_i64(args, "schedule_id")?;
+            let row = state
+                .store
+                .get_schedule(sid)?
+                .ok_or_else(|| ToolError::Failed(format!("schedule {sid} not found")))?;
+            if !row.schedule.is_continuous() {
+                return Err(ToolError::Failed(format!(
+                    "schedule {sid} is not continuous, so it has no run waiting to join the \
+                     line; use run_flow to run its flow once now"
+                )));
+            }
+            let row = crate::api::schedules::join_now_inner(state, sid).await?;
+            Ok(
+                json!({"schedule": row, "note": "its run joins the line now; follow it with list_runs"}),
+            )
+        }
+        "skip_schedule_fires" => {
+            let sid = arg_i64(args, "schedule_id")?;
+            let fires: Vec<i64> = match args.get("fires") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(v) => serde_json::from_value(v.clone()).map_err(|_| {
+                    ToolError::Failed(
+                        "fires must be a list of times in microseconds since the epoch".into(),
+                    )
+                })?,
+            };
+            let next = args
+                .get("next")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
+            if fires.is_empty() == next.is_none() {
+                return Err(ToolError::Failed(
+                    "give either fires or next, and not both".into(),
+                ));
+            }
+            let body = crate::api::schedules::SkipBody {
+                fires,
+                next,
+                by: None,
+            };
+            let out = crate::api::schedules::add_skips_inner(state, sid, body).await?;
+            Ok(serde_json::to_value(out).unwrap_or(Value::Null))
+        }
+        "unskip_schedule_fire" => {
+            let sid = arg_i64(args, "schedule_id")?;
+            let fire = arg_i64(args, "fire")?;
+            let row = crate::api::schedules::delete_skip_inner(state, sid, fire).await?;
+            Ok(json!({"schedule": row, "restored": fire}))
+        }
+        "emit_event" => {
+            let event_name = arg_str(args, "name")
+                .ok_or_else(|| ToolError::Failed("name is required".into()))?;
+            // Stricter than `POST /api/events`, which accepts a name from the
+            // engine's catalogue: an assistant that could record `run.failed`
+            // could set off every failure rule without a run having failed.
+            if let Some(prefix) = cereyan_core::events::reserved_prefix(event_name.trim()) {
+                return Err(ToolError::Failed(format!(
+                    "{event_name:?} is under {prefix:?}, a prefix the engine owns; emit_event \
+                     records custom events only, such as orders.ready"
+                )));
+            }
+            let body = observability::EmitEventBody {
+                name: event_name,
+                payload: args
+                    .get("payload")
+                    .and_then(|p| p.as_object())
+                    .cloned()
+                    .unwrap_or_default(),
+                run_id: args.get("run_id").and_then(|v| v.as_i64()),
+                flow_id: None,
+                resource: None,
+            };
+            let event = observability::emit_event_inner(state, body).await?;
+            Ok(json!({"event": event}))
+        }
+        "delete_variable" => {
+            let vname = arg_str(args, "name")
+                .ok_or_else(|| ToolError::Failed("name is required".into()))?;
+            observability::delete_variable_inner(state, &vname)?;
+            Ok(json!({"deleted": true, "name": vname}))
+        }
         other => Err(ToolError::Unknown(other.to_string())),
     }
 }
@@ -1491,6 +1844,132 @@ fn read_resource(state: &AppState, uri: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn valid_tool_name(name: &str) -> bool {
+        !name.is_empty()
+            && name.len() <= TOOL_NAME_MAX
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    }
+
+    #[test]
+    fn the_guide_is_the_skill_without_its_front_matter() {
+        assert!(SKILL.starts_with("---\nname: cereyan-operate\n"));
+        assert!(guide_body().starts_with("# Operate cereyan"));
+        assert!(SKILL.ends_with(guide_body()));
+        assert_eq!(guide(false), guide_body());
+        let read_only = guide(true);
+        assert!(read_only.starts_with("> This server's MCP endpoint is read-only."));
+        assert!(read_only.ends_with(guide_body()));
+    }
+
+    #[test]
+    fn a_plain_flow_tool_name_is_unchanged() {
+        assert_eq!(flow_tool_name("agent", "etl", false), "flow__agent__etl");
+        assert_eq!(flow_tool_name("a/b", "x-y", false), "flow__a_b__x-y");
+    }
+
+    #[test]
+    fn a_flow_tool_name_holds_only_what_a_client_accepts() {
+        let name = flow_tool_name("etl", "load v2.1", false);
+        assert_eq!(name, "flow__etl__load_v2_1");
+        assert!(valid_tool_name(&flow_tool_name("été", "a b/c:d", false)));
+    }
+
+    #[test]
+    fn a_long_flow_tool_name_is_cut_and_stays_stable() {
+        let long = "x".repeat(100);
+        let name = flow_tool_name("project", &long, false);
+        assert_eq!(name.len(), TOOL_NAME_MAX);
+        assert!(valid_tool_name(&name));
+        assert_eq!(name, flow_tool_name("project", &long, false));
+        assert_ne!(name, flow_tool_name("project", &"y".repeat(100), false));
+    }
+
+    #[test]
+    fn flows_that_map_alike_get_different_names() {
+        assert_eq!(
+            plain_flow_tool_name("p", "a b"),
+            plain_flow_tool_name("p", "a.b")
+        );
+        let (one, other) = (
+            flow_tool_name("p", "a b", true),
+            flow_tool_name("p", "a.b", true),
+        );
+        assert_ne!(one, other);
+        assert!(valid_tool_name(&one) && valid_tool_name(&other));
+    }
+
+    #[test]
+    fn a_tool_accepts_what_it_declares_and_nothing_else() {
+        for tool in tool_list() {
+            let declared = tool["inputSchema"]["properties"].as_object().unwrap();
+            let mut args: Map<String, Value> =
+                declared.keys().map(|k| (k.clone(), json!(1))).collect();
+            assert_eq!(undeclared_argument(&tool, &args), None, "{}", tool["name"]);
+            args.insert("no_such_argument".into(), json!(1));
+            assert_eq!(
+                undeclared_argument(&tool, &args).as_deref(),
+                Some("no_such_argument"),
+                "{}",
+                tool["name"]
+            );
+        }
+    }
+
+    /// Every argument a tool's implementation reads is one its schema lists:
+    /// a strict client cannot send an argument that is not declared. Read from
+    /// this file's own source, one `match` arm of `call_tool` at a time.
+    #[test]
+    fn every_argument_a_tool_reads_is_declared() {
+        let source = include_str!("mcp.rs");
+        let start = source.find("async fn call_tool(").unwrap();
+        let end = source[start..].find("\nconst SOURCE_CAP").unwrap() + start;
+        let tools = tool_list();
+        let mut names: Vec<String> = Vec::new();
+        let mut seen = 0;
+        let check = |names: &[String], body: &str| {
+            let body: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+            let mut keys: Vec<&str> = Vec::new();
+            for marker in ["args,\"", "args.get(\""] {
+                for (at, _) in body.match_indices(marker) {
+                    let rest = &body[at + marker.len()..];
+                    keys.push(&rest[..rest.find('"').unwrap()]);
+                }
+            }
+            for name in names {
+                let tool = tools
+                    .iter()
+                    .find(|t| t["name"] == name.as_str())
+                    .unwrap_or_else(|| panic!("{name} is handled but not listed"));
+                for key in &keys {
+                    assert!(
+                        tool["inputSchema"]["properties"].get(key).is_some(),
+                        "{name} reads {key:?} but does not declare it"
+                    );
+                }
+            }
+        };
+        let mut body = String::new();
+        for line in source[start..end].lines() {
+            let arm = line.strip_prefix("        \"").filter(|l| l.contains("=>"));
+            if let Some(arm) = arm {
+                check(&names, &body);
+                seen += names.len();
+                body.clear();
+                let head = arm.split("=>").next().unwrap();
+                names = head
+                    .split('|')
+                    .map(|n| n.trim().trim_matches('"').to_string())
+                    .collect();
+            }
+            body.push_str(line);
+        }
+        check(&names, &body);
+        seen += names.len();
+        assert_eq!(seen, tools.len(), "every listed tool has an arm");
+    }
 
     #[test]
     fn only_json_bodies_are_read() {

@@ -103,5 +103,6 @@ A page that moves keeps its old URL: add `old/path.md: new/path.md` to `redirect
 
 1. Your change names the pages you added or changed, or says no documentation change is needed and why.
 2. Every new option, route, event, state, key, or MCP tool appears on a Reference page, and on a Concept or Guide page where a reader would use it.
-3. `CHANGELOG.md` has an entry under Unreleased for anything a reader would notice.
-4. `just docs-test` and `just lint` pass.
+3. A new or changed MCP tool is reflected in the operating skill, `python/cereyan/skills/cereyan-operate/SKILL.md`, when an assistant would reach for it; a test fails when the skill names a tool that does not exist, but nothing can tell that it leaves one out.
+4. `CHANGELOG.md` has an entry under Unreleased for anything a reader would notice.
+5. `just docs-test` and `just lint` pass.

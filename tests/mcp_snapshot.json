@@ -5,7 +5,7 @@
       "resources": {},
       "tools": {}
     },
-    "instructions": "cereyan runs Python pipelines on this machine. Use list_flows to see what can run, run_flow to start work, get_run and run_logs to follow it, and explain_failure when a run fails. Flows run on demand: a flow needs no schedule, and run_flow is how work usually starts. For work that should recur, list_schedules shows what is scheduled and the create, edit, delete, pause and resume schedule tools manage it. Writes take effect immediately.",
+    "instructions": "cereyan runs Python pipelines on this machine. Read the resource cereyan://guide for how to operate it: what each run state means and which tool applies. In short: list_flows shows what can run, and run_flow starts a run now; a flow needs no schedule. Follow a run with get_run and run_logs. When a run fails, call explain_failure, and once the cause is dealt with, rerun_run with from set to failure. When a run is not starting, call queue_status. backfill creates one run per date and is a dry run until told otherwise. list_schedules shows what recurs, and the create, edit, pause, resume and delete schedule tools manage it. list_waiting_runs shows paused runs; resume_run and send_message answer them. Tools marked read-only change nothing; every other tool takes effect immediately.",
     "protocolVersion": "2025-06-18",
     "serverInfo": {
       "name": "cereyan"
@@ -15,7 +15,34 @@
     "diagnose_run": [
       {
         "content": {
-          "text": "Run <run_id> of a cereyan pipeline needs a diagnosis. Call the explain_failure tool with run_id <run_id>, read the failed task runs, the error log lines, and the events, then summarise the root cause in two sentences and suggest one concrete next step (rerun with run_flow, fix the code, or adjust a schedule).",
+          "text": "Run <run_id> of a cereyan pipeline needs a diagnosis. Call the explain_failure tool with run_id <run_id>, read the failed task runs, the error log lines, and the events, then summarise the root cause in two sentences and suggest one concrete next step: a fix to the code or the data, a change to a schedule, or, once the cause is dealt with, rerun_run with from set to failure so the tasks that completed are not run again.",
+          "type": "text"
+        },
+        "role": "user"
+      }
+    ],
+    "health_check": [
+      {
+        "content": {
+          "text": "Check this cereyan server. Call server_health for the engines, queue, and resources; call list_runs with state_type Failed and again with state_type Crashed for recent problems; call list_schedules and note any schedule that is paused or whose next fire is missing. Report in a few lines what needs attention, most urgent first, and say when nothing does.",
+          "type": "text"
+        },
+        "role": "user"
+      }
+    ],
+    "plan_backfill": [
+      {
+        "content": {
+          "text": "Plan a backfill of flow <flow> over parameter <parameter> from <start> to <end>. First call the backfill tool with those arguments and dry_run left at its default, which creates nothing, and review the number of runs and the first and last values it reports. If the range and count look right, call backfill again with dry_run false to create the runs, then report the backfill id so progress can be followed with get_backfill. If the count is surprising, stop and ask.",
+          "type": "text"
+        },
+        "role": "user"
+      }
+    ],
+    "unstick_run": [
+      {
+        "content": {
+          "text": "Run <run_id> of a cereyan pipeline is not starting or not progressing. Call get_run with run_id <run_id> and read its state type, state name and scheduled_time. If it has not started (Scheduled or Pending), call queue_status and find the run in in_line: its reason says what holds it, and list_resources or get_backfill gives the detail. If it is Paused, call list_waiting_runs and report the question or the topic it waits for; answer only with what you were given. If it is Running without progress, call run_logs with order desc for its newest lines and server_health for its engine and the workers. Report the cause in two sentences and one concrete next step, and change nothing unless asked.",
           "type": "text"
         },
         "role": "user"
@@ -33,6 +60,17 @@
       ],
       "description": "Explain why a run failed and what to do about it",
       "name": "diagnose_run"
+    },
+    {
+      "arguments": [
+        {
+          "description": "The run id",
+          "name": "run_id",
+          "required": true
+        }
+      ],
+      "description": "Find out why a run is not starting or not progressing, and what to do about it",
+      "name": "unstick_run"
     },
     {
       "arguments": [],
@@ -80,7 +118,14 @@
       "uriTemplate": "cereyan://runs/{id}/artifacts"
     }
   ],
-  "resources": [],
+  "resources": [
+    {
+      "description": "How to operate cereyan with these tools: what each run state means, diagnosing a failed or stuck run, rerunning, backfilling, schedules, and paused runs",
+      "mimeType": "text/markdown",
+      "name": "Operating guide",
+      "uri": "cereyan://guide"
+    }
+  ],
   "response_keys": {
     "backfill": {
       "dry run": {
@@ -205,11 +250,26 @@
         ]
       }
     },
+    "delete_variable": {
+      "default": {
+        "keys": [
+          "deleted",
+          "name"
+        ]
+      }
+    },
     "edit_schedule": {
       "default": {
         "keys": [
           "next_fires",
           "schedule"
+        ]
+      }
+    },
+    "emit_event": {
+      "default": {
+        "keys": [
+          "event"
         ]
       }
     },
@@ -327,6 +387,14 @@
         ]
       }
     },
+    "get_task_run": {
+      "default": {
+        "keys": [
+          "logs",
+          "task_run"
+        ]
+      }
+    },
     "list_artifacts": {
       "default": {
         "items": {
@@ -425,6 +493,24 @@
         ]
       }
     },
+    "list_rule_firings": {
+      "default": {
+        "items": {
+          "firings": [
+            "event_id",
+            "id",
+            "outcomes",
+            "rule_id",
+            "run_id",
+            "timestamp"
+          ]
+        },
+        "keys": [
+          "firings",
+          "rule_id"
+        ]
+      }
+    },
     "list_rules": {
       "default": {
         "keys": [
@@ -500,6 +586,56 @@
         ]
       }
     },
+    "list_upcoming_runs": {
+      "default": {
+        "items": {
+          "upcoming": [
+            "attempt",
+            "attributes",
+            "backfill_id",
+            "crash_count",
+            "created_at",
+            "created_by",
+            "end_time",
+            "engine_id",
+            "engine_pid",
+            "external_id",
+            "failure_count",
+            "flow_id",
+            "flow_name",
+            "group",
+            "host",
+            "id",
+            "lease",
+            "name",
+            "parameters",
+            "parent_run_id",
+            "priority",
+            "processor",
+            "project",
+            "projected",
+            "report_seq",
+            "schedule_id",
+            "scheduled_time",
+            "skipped",
+            "skipped_at",
+            "skipped_by",
+            "source_hash",
+            "start_time",
+            "state",
+            "tags",
+            "task_counts",
+            "total_run_time",
+            "unique_key"
+          ]
+        },
+        "keys": [
+          "flow",
+          "project",
+          "upcoming"
+        ]
+      }
+    },
     "list_variables": {
       "default": {
         "items": {
@@ -517,10 +653,60 @@
         ]
       }
     },
+    "list_waiting_runs": {
+      "default": {
+        "items": {
+          "runs": [
+            "flow",
+            "flow_id",
+            "id",
+            "name",
+            "pending",
+            "project",
+            "state"
+          ]
+        },
+        "keys": [
+          "count",
+          "next_cursor",
+          "runs"
+        ]
+      }
+    },
+    "list_workers": {
+      "default": {
+        "keys": [
+          "workers"
+        ]
+      }
+    },
     "pause_schedule": {
       "default": {
         "keys": [
           "schedule"
+        ]
+      }
+    },
+    "pause_scheduler": {
+      "default": {
+        "keys": [
+          "paused",
+          "reason",
+          "since",
+          "suppress_rules",
+          "until"
+        ]
+      }
+    },
+    "queue_status": {
+      "default": {
+        "keys": [
+          "as_of",
+          "in_line",
+          "more",
+          "paused",
+          "processors",
+          "running"
         ]
       }
     },
@@ -544,6 +730,15 @@
       "default": {
         "keys": [
           "schedule"
+        ]
+      }
+    },
+    "resume_scheduler": {
+      "default": {
+        "keys": [
+          "held",
+          "paused",
+          "schedules"
         ]
       }
     },
@@ -571,7 +766,23 @@
         },
         "keys": [
           "logs",
-          "next_cursor"
+          "next_cursor",
+          "total"
+        ]
+      }
+    },
+    "run_schedule_now": {
+      "default": {
+        "keys": [
+          "note",
+          "schedule"
+        ]
+      }
+    },
+    "send_message": {
+      "default": {
+        "keys": [
+          "run"
         ]
       }
     },
@@ -622,6 +833,23 @@
           "variable"
         ]
       }
+    },
+    "skip_schedule_fires": {
+      "default": {
+        "keys": [
+          "downstream",
+          "schedule",
+          "skipped"
+        ]
+      }
+    },
+    "unskip_schedule_fire": {
+      "default": {
+        "keys": [
+          "restored",
+          "schedule"
+        ]
+      }
     }
   },
   "tools": [
@@ -660,6 +888,13 @@
           "attributes": {
             "description": "Comma-separated key=value pairs the run's attributes (set_attributes) must match",
             "type": "string"
+          },
+          "cursor": {
+            "description": "next_cursor of the previous page, to continue after it; keep the other arguments the same",
+            "type": [
+              "string",
+              "integer"
+            ]
           },
           "flow": {
             "type": "string"
@@ -750,10 +985,17 @@
         "destructiveHint": false,
         "readOnlyHint": true
       },
-      "description": "Log lines of a run, oldest first. Filter by minimum level (10 debug, 20 info, 30 warning, 40 error) or a search string. Read-only.",
+      "description": "Log lines of a run, oldest first, or newest first with order desc to read a long log from its end. Filter by minimum level (10 debug, 20 info, 30 warning, 40 error), a search string, or one task run. The first page carries total, the number of lines that match. Read-only.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "cursor": {
+            "description": "next_cursor of the previous page, to continue after it; keep the other arguments the same",
+            "type": [
+              "string",
+              "integer"
+            ]
+          },
           "limit": {
             "default": 200,
             "maximum": 1000,
@@ -763,11 +1005,24 @@
           "min_level": {
             "type": "integer"
           },
+          "order": {
+            "default": "asc",
+            "description": "desc returns the newest lines first, and next_cursor then leads to older ones",
+            "enum": [
+              "asc",
+              "desc"
+            ],
+            "type": "string"
+          },
           "run_id": {
             "type": "integer"
           },
           "search": {
             "type": "string"
+          },
+          "task_run_id": {
+            "description": "Only the lines this task run logged",
+            "type": "integer"
           }
         },
         "required": [
@@ -786,6 +1041,13 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "cursor": {
+            "description": "next_cursor of the previous page, to continue after it; keep the other arguments the same",
+            "type": [
+              "string",
+              "integer"
+            ]
+          },
           "flow_id": {
             "type": "integer"
           },
@@ -817,6 +1079,13 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "cursor": {
+            "description": "next_cursor of the previous page, to continue after it; keep the other arguments the same",
+            "type": [
+              "string",
+              "integer"
+            ]
+          },
           "flow": {
             "type": "string"
           },
@@ -931,6 +1200,10 @@
             "description": "Flow parameters as JSON",
             "type": "object"
           },
+          "project": {
+            "description": "The flow's project, when the name exists in several",
+            "type": "string"
+          },
           "tags": {
             "items": {
               "type": "string"
@@ -998,6 +1271,13 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "cursor": {
+            "description": "next_cursor of the previous page, to continue after it; keep the other arguments the same",
+            "type": [
+              "string",
+              "integer"
+            ]
+          },
           "flow": {
             "description": "Flow name, or project/flow when the name exists in several projects",
             "type": "string"
@@ -1085,6 +1365,10 @@
             "type": "boolean"
           },
           "parameter": {
+            "type": "string"
+          },
+          "project": {
+            "description": "The flow's project, when the name exists in several",
             "type": "string"
           },
           "reverse": {
@@ -1517,7 +1801,7 @@
         "destructiveHint": false,
         "readOnlyHint": true
       },
-      "description": "The remote workers registered with this server: each one's name, status (online, draining, offline), processors, labels, cereyan version, the modules whose code differs from the server's, and when it was last heard from. Read-only; draining, resizing and forgetting workers is done in the UI or the HTTP API.",
+      "description": "The remote workers registered with this server: each one's name, status (online, draining, offline), processors, labels, cereyan version, the modules whose code differs from the server's, and when it was last heard from. Draining, resizing and forgetting workers is done in the UI or the HTTP API. Read-only.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {},
@@ -1601,6 +1885,231 @@
         "type": "object"
       },
       "name": "rerun_run"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Why a run is not starting: the runs in line in dispatch order, each with how long it has waited and whether it can start or what holds it (a resource, max_concurrent, a backfill's concurrency, or no free processor), what each busy processor is running, and the processors of each host. Read-only.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 50,
+            "description": "Runs in line to list; the rest are counted in more",
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "queue_status"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "readOnlyHint": true
+      },
+      "description": "A flow's runs already created for a later time and the next fires of its schedules, in time order, each marked when it has been skipped. Times are microseconds since the epoch, the form skip_schedule_fires takes. Read-only.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "fires": {
+            "default": 5,
+            "description": "Fires of each active schedule to list past the runs already created",
+            "maximum": 100,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "flow": {
+            "description": "Flow name, or project/flow when the name exists in several projects",
+            "type": "string"
+          },
+          "project": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "flow"
+        ],
+        "type": "object"
+      },
+      "name": "list_upcoming_runs"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "readOnlyHint": true
+      },
+      "description": "A rule's recent firings, newest first: when it fired, the event and run that caused it, and the outcome of each action. Rule ids come from list_rules. Read-only.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 50,
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "rule_id": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "rule_id"
+        ],
+        "type": "object"
+      },
+      "name": "list_rule_firings"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "readOnlyHint": true
+      },
+      "description": "One task run with its state and failure message, timing, parents and attempt counts, and the last lines it logged. Task run ids come from get_run. Read-only.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "task_run_id": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "task_run_id"
+        ],
+        "type": "object"
+      },
+      "name": "get_task_run"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Make a continuous schedule's waiting run join the line now instead of after the rest of its delay. Only for a schedule of kind continuous that is not paused; to run any flow once, use run_flow.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "schedule_id": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schedule_id"
+        ],
+        "type": "object"
+      },
+      "name": "run_schedule_now"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Skip fires of a schedule so they do not run: the listed times, or the next N not yet skipped. Times are microseconds since the epoch, as list_upcoming_runs gives them; a past time or one the schedule does not fire at is refused. A continuous schedule has no fire times: pause it instead.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "fires": {
+            "description": "Fire times to skip, microseconds since the epoch",
+            "items": {
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "next": {
+            "description": "Skip the next N fires not already skipped instead of listing them",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "schedule_id": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schedule_id"
+        ],
+        "type": "object"
+      },
+      "name": "skip_schedule_fires"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Undo a skip before its fire time, so the schedule runs at that time again.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "fire": {
+            "description": "The skipped fire time, microseconds since the epoch",
+            "type": "integer"
+          },
+          "schedule_id": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schedule_id",
+          "fire"
+        ],
+        "type": "object"
+      },
+      "name": "unskip_schedule_fire"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "readOnlyHint": false
+      },
+      "description": "Record a custom event so the rules that match it fire. The name is yours to choose; names the engine uses, such as run.failed, are refused.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "description": "Dotted event name such as orders.ready",
+            "type": "string"
+          },
+          "payload": {
+            "description": "Data a rule's condition and templates can read",
+            "type": "object"
+          },
+          "run_id": {
+            "description": "The run the event is about, if any",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "name": "emit_event"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "readOnlyHint": false
+      },
+      "description": "Delete a variable. Flows that read it afterwards get their default or fail.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "name": "delete_variable"
     },
     {
       "annotations": {

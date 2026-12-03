@@ -164,6 +164,11 @@ const RUNNING_TASKS: usize = 5;
 
 #[utoipa::path(get, path = "/api/queue", responses((status = 200, body = QueueView)))]
 pub async fn get_queue(State(state): State<Arc<AppState>>) -> ApiResult<Json<QueueView>> {
+    Ok(Json(queue_view(&state).await?))
+}
+
+/// The queue as `GET /api/queue` and the MCP `queue_status` tool read it.
+pub(crate) async fn queue_view(state: &Arc<AppState>) -> ApiResult<QueueView> {
     let sup = &state.supervisor;
     let (items, line, total) = sup.queue_snapshot(IN_LINE_LIMIT);
     let now = cereyan_core::now_micros();
@@ -287,7 +292,7 @@ pub async fn get_queue(State(state): State<Arc<AppState>>) -> ApiResult<Json<Que
     };
     let source = source_of("server.max_engines");
     let warm_source = source_of("server.warm_engines");
-    Ok(Json(QueueView {
+    Ok(QueueView {
         processors: Processors {
             count: sup.max_engines(),
             cap: sup.cpu_cap,
@@ -323,7 +328,7 @@ pub async fn get_queue(State(state): State<Arc<AppState>>) -> ApiResult<Json<Que
         in_line,
         joining,
         paused_loops,
-    }))
+    })
 }
 
 #[cfg(test)]

@@ -23,6 +23,8 @@ Every tool description states its effect so a model can decide before calling. A
 
 ## Resources
 
+`cereyan://guide` is the operating guide: the body of the `cereyan-operate` skill that ships in the package (`python/cereyan/skills/cereyan-operate/SKILL.md`), which `cereyan skill install` writes into an assistant host's skills directory. On a read-only server it opens with a note that tools which change state are not available.
+
 <!-- generated: resources -->
 
 ## Prompts

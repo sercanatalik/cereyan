@@ -32,6 +32,8 @@ def _argument(name: str, schema: dict, required: bool) -> str:
     if kind == "array":
         item = schema.get("items", {}).get("type", "any")
         facts.append(f"array of {item}")
+    elif isinstance(kind, list):
+        facts.append(" or ".join(kind))
     elif kind:
         facts.append(kind)
     else:
@@ -114,18 +116,16 @@ def _handshake(doc: dict) -> list[str]:
 
 
 def _tools(doc: dict) -> list[str]:
+    keys = doc["response_keys"]
     read_only, changing = [], []
     for tool in doc["tools"]:
-        if tool["description"].endswith(READ_ONLY):
-            read_only.append(tool)
-        elif tool["description"].endswith("."):
-            changing.append(tool)
-        else:
+        # The annotation is what a client gates approval on and what read-only mode filters by.
+        (read_only if tool["annotations"]["readOnlyHint"] else changing).append(tool)
+        if not tool["name"].startswith("flow__") and not keys.get(tool["name"]):
             _fail(
-                f"tool {tool['name']!r} has a description that neither ends in {READ_ONLY!r} nor in a "
-                "full stop, so it cannot be classified; fix the description in crates/server/src/mcp.rs"
+                f"tool {tool['name']!r} has no recorded response keys; call it in _response_keys in "
+                "tests/test_agent_mcp.py and refresh the snapshot"
             )
-    keys = doc["response_keys"]
     out = [f"### Read-only tools ({len(read_only)})", ""]
     _tool_table(read_only, keys, out)
     out += [f"### Tools that change state ({len(changing)})", ""]
@@ -135,10 +135,16 @@ def _tools(doc: dict) -> list[str]:
 
 def _resources(doc: dict) -> list[str]:
     out = [
-        "`resources/list` returns none: both resources are templates, listed by "
-        "`resources/templates/list` and fetched with `resources/read`."
-        if not doc["resources"]
-        else "`resources/list` returns the resources below.",
+        "`resources/list` returns the resources below; `resources/read` fetches one.",
+        "",
+        "| URI | Name | Content | MIME type |",
+        "|---|---|---|---|",
+    ]
+    for r in doc["resources"]:
+        out.append(f"| `{r['uri']}` | {r['name']} | {r['description']} | `{r['mimeType']}` |")
+    out += [
+        "",
+        "Templates are listed by `resources/templates/list`, not `resources/list`, and fetched the same way.",
         "",
         "| URI template | Name | Content | MIME type |",
         "|---|---|---|---|",
@@ -162,7 +168,7 @@ def _prompts(doc: dict) -> list[str]:
         out.append(f"| `{p['name']}` | {args} | {p['description']} |")
     out.append("")
     for name, messages in (doc.get("prompt_messages") or {}).items():
-        out.append(f"`{name}` renders one message:")
+        out.append(f"`{name}` renders one message, shown here with placeholder arguments:")
         out.append("")
         for message in messages:
             out.append(f"> **{message['role']}**: {message['content']['text']}")

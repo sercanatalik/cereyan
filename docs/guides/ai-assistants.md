@@ -18,7 +18,7 @@ Hosts that speak stdio start `cereyan mcp`, which proxies every message to the r
 }
 ```
 
-For Claude Code that is `claude mcp add cereyan -- cereyan mcp` or the same block in `.mcp.json`. `cereyan mcp` finds the server through `server.json` in the runtime home, and `--url` and `--socket` override it. The API token comes from `CEREYAN_TOKEN`, as in the block above; `--token` is a global flag, so on the command line it goes before the subcommand (`cereyan --token <token> mcp`, not `cereyan mcp --token <token>`). With a Unix socket and no token the proxy connects over the socket. Start `cereyan serve` first; the proxy reports an error to the host when no server is running.
+For Claude Code that is `claude mcp add cereyan -- cereyan mcp` or the same block in `.mcp.json`; for Claude Desktop the block goes in `claude_desktop_config.json`. Then run [`cereyan skill install`](#give-the-agent-the-skill-and-the-docs) so the assistant has the operating guide. `cereyan mcp` finds the server through `server.json` in the runtime home, and `--url` and `--socket` override it. The API token comes from `CEREYAN_TOKEN`, as in the block above; `--token` is a global flag, so on the command line it goes before the subcommand (`cereyan --token <token> mcp`, not `cereyan mcp --token <token>`). With a Unix socket and no token the proxy connects over the socket. Start `cereyan serve` first; the proxy reports an error to the host when no server is running.
 
 ## Connect over HTTP
 
@@ -49,13 +49,25 @@ assert {"list_flows", "run_flow", "explain_failure", "resume_run"} <= tools
 
 ## What the agent can do
 
-The tool set is curated: twenty read-only tools (`list_flows`, `list_runs`, `get_run`, `compare_runs`, `run_logs`, `list_events`, `list_artifacts`, `list_rules`, `list_schedules`, `explain_failure`, `list_waiting_runs`, `list_backfills`, `get_backfill`, `get_flow_source`, `server_health`, `list_variables`, `list_workers`, `list_resources`, `flow_dependencies`, `check_flows`) and fifteen that change state (`run_flow`, `rerun_run`, `cancel_run`, `resume_run`, `send_message`, `backfill`, `cancel_backfill`, `create_schedule`, `edit_schedule`, `delete_schedule`, `pause_schedule`, `resume_schedule`, `pause_scheduler`, `resume_scheduler`, `set_variable`). Every description states its effect, every tool carries the MCP `readOnlyHint` and `destructiveHint` annotations so a client can gate approval on them, `backfill` dry-runs unless told otherwise, `list_variables` never returns a secret's value, `get_flow_source` reads only from the flow's own source directory, `check_flows` runs [`cereyan check`](test-a-pipeline.md#check-the-directory-before-serving) on the served directory in a child process, and rule creation is not exposed. The full list with each argument's type, default, and range, and the keys every tool returns, is on the [MCP reference](../reference/mcp.md) page.
+The tool set is curated rather than a mirror of the HTTP API.
+
+| To | Tools |
+|---|---|
+| See what exists | `list_flows`, `get_flow_source`, `flow_dependencies`, `check_flows` |
+| Follow work | `list_runs`, `get_run`, `run_logs`, `list_events`, `list_artifacts` |
+| Diagnose | `explain_failure`, `get_task_run`, `compare_runs`, `queue_status`, `server_health`, `list_resources`, `list_workers` |
+| Start and stop work | `run_flow`, `rerun_run`, `cancel_run`, `backfill`, `list_backfills`, `get_backfill`, `cancel_backfill` |
+| Answer paused runs | `list_waiting_runs`, `resume_run`, `send_message` |
+| Manage schedules | `list_schedules`, `create_schedule`, `edit_schedule`, `delete_schedule`, `pause_schedule`, `resume_schedule`, `list_upcoming_runs`, `skip_schedule_fires`, `unskip_schedule_fire`, `run_schedule_now`, `pause_scheduler`, `resume_scheduler` |
+| Rules, events and variables | `list_rules`, `list_rule_firings`, `emit_event`, `list_variables`, `set_variable`, `delete_variable` |
+
+Every description states its effect, and every tool carries the MCP `readOnlyHint` and `destructiveHint` annotations so a client can gate approval on them. `backfill` dry-runs unless told otherwise, `list_variables` never returns a secret's value, `get_flow_source` reads only from the flow's own source directory, `check_flows` runs [`cereyan check`](test-a-pipeline.md#check-the-directory-before-serving) on the served directory in a child process, `emit_event` records custom events only and refuses a name under a prefix the engine owns, such as `run.`, and rule creation is not exposed. A list that returns `next_cursor` takes it back as `cursor`, and `run_logs` with `order: "desc"` reads a long log from its end. Each argument's type, default, and range, and the keys every tool returns, are on the [MCP reference](../reference/mcp.md) page.
 
 A flow can publish itself as a tool: `@flow(mcp_tool=True)` lists it as `flow__<project>__<name>` with the flow's parameters as the tool's arguments, so an agent starts it without knowing `run_flow`. Nothing else changes; the run is the same run.
 
-Schedules are the one place where an agent has less room than the flow page: editing a schedule that was declared in code detaches it from that declaration for good and the result says so, and deleting such a schedule is refused, because the declaration would recreate it at the next restart. See [Schedules](../concepts/schedules.md).
+Schedules are the one place where an agent has less room than the flow page: an edit to a schedule that was declared in code lasts until the server restarts, when the declaration applies again, and the result says so; deleting such a schedule is refused, because the declaration would recreate it at the next restart. See [Schedules](../concepts/schedules.md).
 
-Two resource templates, `cereyan://runs/{id}/logs` and `cereyan://runs/{id}/artifacts`, expose a run's logs and artifacts as JSON — they are listed by `resources/templates/list`, not `resources/list`. Three prompts steer common tasks: `diagnose_run` tells the model to call `explain_failure` and summarise the cause, `health_check` walks `server_health`, the failed and crashed runs, and the schedules, and `plan_backfill` dry-runs a backfill and creates it only after reviewing the count.
+Two resource templates, `cereyan://runs/{id}/logs` and `cereyan://runs/{id}/artifacts`, expose a run's logs and artifacts as JSON — they are listed by `resources/templates/list`, not `resources/list`. Four prompts steer common tasks: `diagnose_run` tells the model to call `explain_failure` and summarise the cause, `unstick_run` works out why a run is not starting or not progressing, `health_check` walks `server_health`, the failed and crashed runs, and the schedules, and `plan_backfill` dry-runs a backfill and creates it only after reviewing the count.
 
 ## Know what the agent did
 
@@ -78,8 +90,14 @@ Or `--mcp-read-only`, `CEREYAN_MCP_READ_ONLY`, or `app.serve(mcp_read_only=True)
 
 A flow paused with `wait_for_input` shows its question in `get_run`; the agent answers with `resume_run`. A flow paused on `receive(topic)` shows the topic instead, and the agent sends the payload with `send_message`. `list_waiting_runs` returns every paused run with its prompt or topic, so an agent can find the ones it owns. Combine this with a proactive rule on `run.paused` so a human is paged when neither an agent nor a person has answered in time. See [Pause a run for approval](human-approval.md) and [Send a message to a running flow](messages.md).
 
-## Point the agent at the docs
+## Give the agent the skill and the docs
 
-The whole site is available as one file at [llms-full.txt](https://sercanatalik.github.io/cereyan/llms-full.txt), with [llms.txt](https://sercanatalik.github.io/cereyan/llms.txt) as the index.
+Cereyan ships an operating skill, `cereyan-operate`: what each run state means and which tool acts on it, diagnosing a failed run or one that is not starting, rerunning, backfilling, schedules, and paused runs. Install it where the host looks for skills:
+
+```bash
+cereyan skill install   # .claude/skills/cereyan-operate/SKILL.md; --dir chooses another skills directory
+```
+
+A skill file you have edited is left alone unless you pass `--force`; `cereyan skill show` prints the shipped text. A host without skills reads the same guide from the server as the MCP resource `cereyan://guide`, which the `initialize` instructions point to. For writing flows, the whole site is available as one file at [llms-full.txt](https://sercanatalik.github.io/cereyan/llms-full.txt), with [llms.txt](https://sercanatalik.github.io/cereyan/llms.txt) as the index.
 
 Related: [MCP tools, resources and prompts](../reference/mcp.md), the [agent diagnosis example](../examples/agent_diagnosis.md).

@@ -25,6 +25,17 @@ cereyan --help
 python -c "import cereyan; print(cereyan.__version__)"
 ```
 
+## Connect an AI assistant
+
+The MCP server and the operating skill are in the wheel, so there is nothing more to install. With a server running (`cereyan serve .`):
+
+```bash
+claude mcp add cereyan -- cereyan mcp    # Claude Code; other hosts take the same command in their MCP configuration
+cereyan skill install                    # writes .claude/skills/cereyan-operate/SKILL.md
+```
+
+Set `CEREYAN_TOKEN` in the host's configuration when the server requires a token. [Use cereyan from an AI assistant](../guides/ai-assistants.md) covers Claude Desktop, HTTP clients, what the assistant can do, and a read-only server.
+
 ## What gets created
 
 The first run creates the runtime home, `~/.cereyan` by default, holding the SQLite database and, later, `server.json` while a server runs, `secret.key` once a secret variable exists, and `storage/` for persisted results. Set `CEREYAN_HOME` or pass `--home` to put it elsewhere; see [Engines and the home directory](../concepts/engines-and-home.md).

@@ -123,6 +123,15 @@ def build_parser() -> argparse.ArgumentParser:
     mcp.add_argument("--socket", help="Unix socket path of the server")
     mcp.set_defaults(func=cmd_mcp)
 
+    skill = sub.add_parser("skill", help="the operating guide for AI assistants that ships with cereyan")
+    skill_sub = skill.add_subparsers(dest="skill_command", required=True)
+    show = skill_sub.add_parser("show", help="print the skill")
+    show.set_defaults(func=cmd_skill_show)
+    install = skill_sub.add_parser("install", help="write the skill into an assistant host's skills directory")
+    install.add_argument("--dir", help="skills directory to write into (default: .claude/skills under the working directory)")
+    install.add_argument("--force", action="store_true", help="replace a skill file whose content differs from the shipped one")
+    install.set_defaults(func=cmd_skill_install)
+
     runs = sub.add_parser("runs", help="inspect runs")
     runs_sub = runs.add_subparsers(dest="runs_command", required=True)
     ls = runs_sub.add_parser("ls", help="list recent runs")
@@ -476,6 +485,44 @@ def cmd_mcp(args) -> int:
     from .mcp import main as mcp_main
 
     return mcp_main(url=args.url, token=args.client_token, socket_path=args.socket)
+
+
+SKILL_NAME = "cereyan-operate"
+
+
+def skill_text() -> str:
+    """The operating skill shipped in the package, front matter included."""
+    from importlib import resources
+
+    return resources.files("cereyan").joinpath("skills", SKILL_NAME, "SKILL.md").read_text(encoding="utf-8")
+
+
+def cmd_skill_show(args) -> int:
+    sys.stdout.write(skill_text())
+    return EXIT_OK
+
+
+def cmd_skill_install(args) -> int:
+    text = skill_text()
+    target = os.path.join(args.dir or os.path.join(".claude", "skills"), SKILL_NAME, "SKILL.md")
+    if os.path.exists(target):
+        with open(target, encoding="utf-8") as fh:
+            current = fh.read()
+        if current == text:
+            print(f"{target} is up to date")
+            return EXIT_OK
+        if not args.force:
+            print(
+                f"error: {target} differs from the skill shipped with this version and was left as it is; "
+                "pass --force to replace it",
+                file=sys.stderr,
+            )
+            return EXIT_SCHEDULING
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    with open(target, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    print(f"wrote {target}")
+    return EXIT_OK
 
 
 def _scheduler_status_line(status: dict) -> str:
