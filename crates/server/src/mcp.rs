@@ -34,12 +34,22 @@ pub const GUIDE_URI: &str = "cereyan://guide";
 const INSTRUCTIONS: &str = "cereyan runs Python pipelines on this machine. Read the resource cereyan://guide for how to operate it: what each run state means and which tool applies. In short: list_flows shows what can run, and run_flow starts a run now; a flow needs no schedule. Follow a run with get_run and run_logs. When a run fails, call explain_failure, and once the cause is dealt with, rerun_run with from set to failure. When a run is not starting, call queue_status. backfill creates one run per date and is a dry run until told otherwise. list_schedules shows what recurs, and the create, edit, pause, resume and delete schedule tools manage it. list_waiting_runs shows paused runs; resume_run and send_message answer them. Tools marked read-only change nothing; every other tool takes effect immediately.";
 const INSTRUCTIONS_READ_ONLY: &str = "cereyan runs Python pipelines on this machine. This server's MCP endpoint is read-only: only tools that change nothing are listed, and any other tool call is refused. Read the resource cereyan://guide for what each run state means and how to diagnose a run. In short: list_flows shows what is registered; list_runs, get_run and run_logs follow work; explain_failure diagnoses a failed run and compare_runs sets it against a good one; queue_status says why a run is not starting; list_schedules and list_upcoming_runs show what recurs; list_waiting_runs shows paused runs; server_health covers the engines and workers.";
 
-/// The skill without its front matter, which is for a host's skill loader.
-fn guide_body() -> &'static str {
-    SKILL
+/// A skill's text without its front matter, which is for a host's skill
+/// loader, and with Unix line endings: a Windows checkout embeds the file
+/// with CRLF, and the guide must read the same wherever the server was built.
+fn skill_body(skill: &str) -> String {
+    let text = skill.replace("\r\n", "\n");
+    match text
         .strip_prefix("---\n")
         .and_then(|rest| rest.split_once("\n---\n"))
-        .map_or(SKILL, |(_, body)| body.trim_start())
+    {
+        Some((_, body)) => body.trim_start().to_string(),
+        None => text,
+    }
+}
+
+fn guide_body() -> String {
+    skill_body(SKILL)
 }
 
 /// The guide as this server serves it: on a read-only endpoint it opens by
@@ -1855,13 +1865,23 @@ mod tests {
 
     #[test]
     fn the_guide_is_the_skill_without_its_front_matter() {
-        assert!(SKILL.starts_with("---\nname: cereyan-operate\n"));
-        assert!(guide_body().starts_with("# Operate cereyan"));
-        assert!(SKILL.ends_with(guide_body()));
-        assert_eq!(guide(false), guide_body());
+        let body = guide_body();
+        assert!(body.starts_with("# Operate cereyan"));
+        assert!(!body.contains('\r') && !body.contains("name: cereyan-operate"));
+        assert!(SKILL.replace("\r\n", "\n").ends_with(&body));
+        assert_eq!(guide(false), body);
         let read_only = guide(true);
         assert!(read_only.starts_with("> This server's MCP endpoint is read-only."));
-        assert!(read_only.ends_with(guide_body()));
+        assert!(read_only.ends_with(&body));
+    }
+
+    #[test]
+    fn the_guide_reads_the_same_from_a_windows_checkout() {
+        let unix = "---\nname: x\ndescription: y\n---\n\n# Title\n\nBody\n";
+        let windows = unix.replace('\n', "\r\n");
+        assert_eq!(skill_body(unix), "# Title\n\nBody\n");
+        assert_eq!(skill_body(&windows), skill_body(unix));
+        assert_eq!(skill_body("no front matter\r\n"), "no front matter\n");
     }
 
     #[test]

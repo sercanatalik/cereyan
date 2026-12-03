@@ -1,0 +1,2 @@
+# The operating skill is embedded in the server and installed as it is: keep it LF on every checkout.
+python/cereyan/skills/**/*.md text eol=lf
