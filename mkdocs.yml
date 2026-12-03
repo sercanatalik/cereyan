@@ -54,7 +54,7 @@ theme:
 # pyproject.toml, Cargo.toml, Cargo.lock, uv.lock, ui/package.json and
 # python/cereyan/__init__.py.
 extra:
-  version_display: "4.0.0"
+  version_display: "4.1.0"
 
 extra_css:
   - stylesheets/brand.css

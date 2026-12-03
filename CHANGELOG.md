@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 4.1.0 (2026-12-03)
 
 - **An assistant can page through a list and read a log from its end.** The MCP tools `list_runs`, `run_logs`, `list_events`, `list_artifacts` and `list_waiting_runs` take `cursor`, the `next_cursor` of the page before; they returned one that nothing accepted. `run_logs` takes `order` (`desc` reads the newest lines first), `task_run_id`, and reports `total` on a first page, so a log longer than 1,000 lines can be read to its end. [MCP reference](https://sercanatalik.github.io/cereyan/reference/mcp/)
 - **Fix: `explain_failure` missed the last errors of a noisy run.** It read the first 1,000 warning-or-above lines and kept the last 50 of those. It now reads the newest 50.
