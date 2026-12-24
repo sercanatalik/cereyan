@@ -4,7 +4,7 @@ Cereyan is a Cargo workspace (`crates/`) with a Python package (`python/cereyan`
 
 ## Set up
 
-You need Rust (stable), Python 3.11 or newer with [uv](https://docs.astral.sh/uv/), Node 22, and [just](https://github.com/casey/just).
+You need Rust 1.100.1 via rustup, Python 3.11 or newer with [uv](https://docs.astral.sh/uv/), Node 22, and [just](https://github.com/casey/just).
 
 ```bash
 git clone https://github.com/sercanatalik/cereyan

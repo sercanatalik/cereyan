@@ -1,0 +1,4 @@
+[toolchain]
+# Recheck formatting and lints when updating this pin. Cargo.toml sets the minimum Rust version.
+channel = "1.100.1"
+components = ["rustfmt", "clippy", "rust-analyzer"]

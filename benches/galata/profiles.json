@@ -1,0 +1,212 @@
+{
+  "datawatch": {
+    "manifest": {
+      "contracts": {
+        "_runner.MAINTENANCE": "{1: Broken, 2: BadArgument}",
+        "_runner.TABLES": "{'galata-compact': MAINTENANCE, 'galata-tape-rebuild': MAINTENANCE, 'galata-retain': MAINTENANCE, 'galata-watch': WATCH, 'galata-quant-signals': MAINTENANCE}",
+        "_runner.WATCH": "{1: Findings, 2: BadArgument, 3: NothingToCheck}",
+        "compact.SCHEDULE": "Cron('20 * * * *', timezone='UTC', start_deadline=1800)",
+        "covariance.SCHEDULE": "Cron('15,45 * * * *', timezone='UTC', start_deadline=900)",
+        "project.SCHEDULE": "Cron('40 * * * *', timezone='UTC', start_deadline=1800)",
+        "rebuild.RETRY_DELAYS": "[30, 120, 600]",
+        "retain.SCHEDULE": "Cron('30 1 * * 0', timezone='UTC', start_deadline=3600)",
+        "signals.CALCULATORS": "('carry', 'jumps', 'liquidity', 'basis', 'flow', 'moments', 'cascade', 'leadlag', 'activity', 'realvol', 'macro')",
+        "signals.SCHEDULE": "Cron('15,45 * * * *', timezone='UTC', start_deadline=900)",
+        "watch.SCHEDULE": "Cron('5 * * * *', timezone='UTC', start_deadline=1800)"
+      },
+      "flows": {
+        "compact": {
+          "max_concurrent": "1",
+          "name": "'compact-the-archive'",
+          "on_overlap": "'skip'",
+          "resources": "{'galata-record': 1}",
+          "schedule": "SCHEDULE"
+        },
+        "covariance": {
+          "max_concurrent": "1",
+          "name": "'derive-the-covariance'",
+          "on_overlap": "'skip'",
+          "resources": "{'galata-record': 1}",
+          "schedule": "SCHEDULE"
+        },
+        "project": {
+          "max_concurrent": "1",
+          "name": "'project-the-recent-days'",
+          "on_overlap": "'skip'",
+          "resources": "{'galata-record': 1}",
+          "schedule": "SCHEDULE"
+        },
+        "rebuild": {
+          "name": "'rebuild-one-day'",
+          "resources": "{'galata-record': 1}"
+        },
+        "retain": {
+          "name": "'report-what-retention-would-expire'",
+          "schedule": "SCHEDULE"
+        },
+        "signals": {
+          "max_concurrent": "1",
+          "name": "'derive-the-signals'",
+          "on_overlap": "'skip'",
+          "resources": "{'galata-record': 1}",
+          "schedule": "SCHEDULE"
+        },
+        "watch": {
+          "max_concurrent": "1",
+          "name": "'judge-the-record'",
+          "on_overlap": "'skip'",
+          "schedule": "SCHEDULE"
+        }
+      },
+      "settings": {
+        "resources": {
+          "galata-record": 1
+        },
+        "server": {
+          "engine_scope": "project",
+          "max_engines": 4,
+          "warm_engines": 5
+        }
+      },
+      "sources": {
+        "__init__.py": "20eda8f85d3851f340fbee28252432afa84cadb85a1b6f8bd5ca6f2ab80af7cf",
+        "_runner.py": "7780d9e88499338de79df5148821e0abcb7e22c914d2d7ce11ba918994f8ebfc",
+        "cereyan.toml": "625aae08de1ab0f84735988039b064317c94e14aecc8aafac7a3acc119a0411d",
+        "compact.py": "d700ab9ca6ea79456b65537921c720d3919898df288e77e68d09e7ee9dc30145",
+        "covariance.py": "4a8f67f0807dda0bf44afcfb87cd262184e45e526ac091cf248dcb65d6ca86a6",
+        "project.py": "624b24d4e42885e46221068ffe7833ec29e4a6368d9ac9311817efdd63c97194",
+        "rebuild.py": "2ffd36f03536bed5b0275ce933b50de5244c1bc689e12cd574308e71b5fda6a7",
+        "retain.py": "fb081aa575428d607808b67c1876b9ebb1ec3b416ad7fd86b35c1685eaba17a0",
+        "signals.py": "091dd578be78a841b899c03b75a00ebf1dbcc64ef8d068203eece2cb7d80ad95",
+        "watch.py": "f8288f9ab03ade88fb8cf000f238ee8e201ec4b017ee126932e016a55bdefd98"
+      }
+    },
+    "revision": "d3d033b0ac14eb9e4858ae49045e59b2cc4a5a8a"
+  },
+  "watcher": {
+    "manifest": {
+      "contracts": {
+        "_runner.QUIET": "{'galata-watcher-poll', 'galata-watcher-stream'}",
+        "_runner.TABLES": "{'galata-watcher-poll': {1: Broken, 2: BadArgument}, 'galata-watcher-stream': {1: Broken, 2: BadArgument}, 'galata-notify': {1: NotDelivered, 2: BadArgument}, 'galata-voice-offer': {1: NotOffered, 2: BadArgument}}",
+        "algos.SCHEDULE": "Cron('*/5 * * * *', timezone='UTC')",
+        "digest.SCHEDULE": "Cron('*/5 * * * *', timezone='UTC')",
+        "host.SCHEDULE": "Cron('*/5 * * * *', timezone='UTC')",
+        "limits.SCHEDULE": "Cron('*/15 * * * *', timezone='UTC')",
+        "markets.SCHEDULE": "Cron('*/10 * * * *', timezone='UTC')",
+        "moves.SCHEDULE": "Cron('*/5 * * * *', timezone='UTC')",
+        "options.SCHEDULE": "Cron('*/5 * * * *', timezone='UTC')",
+        "pnl.SCHEDULE": "Cron('*/15 * * * *', timezone='UTC')",
+        "rules.WATCH": "'watch-the-account'",
+        "services.SCHEDULE": "Cron('* * * * *', timezone='UTC')",
+        "stream.SCHEDULE": "Cron('* * * * *', timezone='UTC')",
+        "watch.SCHEDULE": "Cron('* * * * *', timezone='UTC')"
+      },
+      "flows": {
+        "algos": {
+          "app": "APP",
+          "max_concurrent": "1",
+          "name": "'send-the-algo-book-update'",
+          "on_overlap": "'skip'",
+          "schedule": "SCHEDULE"
+        },
+        "digest": {
+          "app": "APP",
+          "max_concurrent": "1",
+          "name": "'send-the-digest'",
+          "on_overlap": "'skip'",
+          "schedule": "SCHEDULE"
+        },
+        "host": {
+          "app": "APP",
+          "max_concurrent": "1",
+          "name": "'watch-the-host'",
+          "on_overlap": "'skip'",
+          "schedule": "SCHEDULE"
+        },
+        "limits": {
+          "app": "APP",
+          "max_concurrent": "1",
+          "name": "'watch-the-risk-limits'",
+          "on_overlap": "'skip'",
+          "schedule": "SCHEDULE"
+        },
+        "markets": {
+          "app": "APP",
+          "max_concurrent": "1",
+          "name": "'send-the-market-update'",
+          "on_overlap": "'skip'",
+          "schedule": "SCHEDULE"
+        },
+        "moves": {
+          "app": "APP",
+          "max_concurrent": "1",
+          "name": "'send-move-alerts'",
+          "on_overlap": "'skip'",
+          "schedule": "SCHEDULE"
+        },
+        "options": {
+          "app": "APP",
+          "max_concurrent": "1",
+          "name": "'send-the-options-digest'",
+          "on_overlap": "'skip'",
+          "schedule": "SCHEDULE"
+        },
+        "pnl": {
+          "app": "APP",
+          "max_concurrent": "1",
+          "name": "'send-the-pnl-summary'",
+          "on_overlap": "'skip'",
+          "schedule": "SCHEDULE"
+        },
+        "services": {
+          "app": "APP",
+          "max_concurrent": "1",
+          "name": "'watch-the-services'",
+          "on_overlap": "'skip'",
+          "schedule": "SCHEDULE"
+        },
+        "stream": {
+          "app": "APP",
+          "holds_processor": "False",
+          "max_concurrent": "1",
+          "name": "'watch-the-stream'",
+          "on_overlap": "'skip'",
+          "schedule": "SCHEDULE"
+        },
+        "watch": {
+          "app": "APP",
+          "max_concurrent": "1",
+          "name": "'watch-the-account'",
+          "on_overlap": "'skip'",
+          "schedule": "SCHEDULE"
+        }
+      },
+      "settings": {
+        "server": {
+          "engine_scope": "project",
+          "max_engines": 4,
+          "warm_engines": 6
+        }
+      },
+      "sources": {
+        "__init__.py": "8714cd989744e3b27365601702200039fdd7c4a581f327eda5435342519c5a2d",
+        "_app.py": "ece3c70fa1b2502e40a509bad3d10311392c26fc8254249f65803e10866dc6d1",
+        "_runner.py": "e03ddba9cb0cb2426b2d7250a53e1ab741aa52401abf9879e82ce38768302e3c",
+        "algos.py": "74bbbdb4dd1f9ee76a00063def2b6aff8a8d97463e4bb775b226db311d96107a",
+        "cereyan.toml": "0835a583dca767a3954edf3cb2e53977407b4bd8fe3a3c721ff4453b9fdf874b",
+        "digest.py": "9401b31c5cac418ffb108d123238ccda8b80a1e5a0ba0d47ab7d43601c5ad9f7",
+        "host.py": "1c4df9b5752ff5bebbf8ea595c1bdc1f48e7605826bfa345d86e035438cdfb47",
+        "limits.py": "4d35b751d0bdcbfb0e247fb6bc9f090f33fc5b32bef349a52db0f6b68301bb51",
+        "markets.py": "68e8209319eb6d3fdccfdc691f59d4a3d16f40111f8b705c224950f0e9cca6c5",
+        "moves.py": "e443eac79df2879f85cf7121298fd8a5cb4c0bc27ea2b7d5eb1f7a7ba3f0fac5",
+        "options.py": "827958f55eae88a13734dcc7afe031e5f7f0497de10ff4c00ab4bddba2eace64",
+        "pnl.py": "03d2c6a2dc280005c0eec187eb4962664d624162d9f5c0dffeab9b094fc8dcf2",
+        "rules.py": "9afaa680c325af7d9e4dc2c1f43652b299ecd24526bf2a8875ad54d36e8270d4",
+        "services.py": "1752548dccc5d2aab87c01418d1f7e70f5843b0d31cc11e6777d2a71021f7230",
+        "stream.py": "8f456c2b35503299f5c0330efe1f26469450fb1c44f8af27ee48cc0f55f95e15",
+        "watch.py": "4e214e8de2d4bb270a19c86b58a7ada7b83876a2c44a99ef4ff1ddef2faa4129"
+      }
+    },
+    "revision": "c2f11e145837fac0859eec9f365cfd09f4e69276"
+  }
+}

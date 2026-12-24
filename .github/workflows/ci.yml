@@ -45,9 +45,7 @@ jobs:
         with:
           name: ui-dist
           path: ui/dist
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - uses: astral-sh/setup-uv@v5
         with:
@@ -89,7 +87,7 @@ jobs:
         with:
           name: ui-dist
           path: ui/dist
-      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - uses: astral-sh/setup-uv@v5
         with:
@@ -118,7 +116,7 @@ jobs:
         with:
           name: ui-dist
           path: ui/dist
-      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - uses: astral-sh/setup-uv@v5
         with:
@@ -222,7 +220,7 @@ jobs:
         with:
           name: ui-dist
           path: ui/dist
-      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - uses: astral-sh/setup-uv@v5
         with:
@@ -250,7 +248,7 @@ jobs:
         with:
           name: ui-dist
           path: ui/dist
-      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - uses: astral-sh/setup-uv@v5
         with:

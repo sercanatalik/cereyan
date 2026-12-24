@@ -5,6 +5,7 @@ members = ["crates/core", "crates/store", "crates/rules", "crates/server", "crat
 [workspace.package]
 version = "4.1.0"
 edition = "2021"
+rust-version = "1.100"
 license = "MIT"
 
 [workspace.dependencies]

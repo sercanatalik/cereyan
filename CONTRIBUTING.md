@@ -4,7 +4,7 @@ The contributing guide lives with the rest of the documentation:
 
 **<https://sercanatalik.github.io/cereyan/contributing/>**
 
-It covers the toolchain (Rust stable, Python 3.11+ with uv, Node 22, just), the everyday
+It covers the toolchain (Rust 1.100.1 via rustup, Python 3.11+ with uv, Node 22, just), the everyday
 `just` recipes, the repository layout, the OpenAPI and MCP snapshots, and the release
 checklist. The source is [`docs/contributing.md`](docs/contributing.md); before adding or
 changing a page under `docs/`, read [`docs/AGENTS.md`](docs/AGENTS.md).
