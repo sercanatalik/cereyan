@@ -2264,6 +2264,7 @@ A fire past the look-ahead, computed from the schedule; no run exists for it yet
 | `applied` | integer | yes |  |
 | `cancel` | boolean | yes |  |
 | `last_seq` | integer (int64) | yes |  |
+| `rejected` | array of integer (int64) | yes | Sequences acknowledged by this report whose event the store refused. |
 | `skipped` | integer | yes |  |
 
 ### `ResetBody`

@@ -48,7 +48,7 @@ RULE_FOOTER = """Runs created by a rule record `created_by = rule:<id>`, and a r
 
 CUSTOM = """## Custom events
 
-`cereyan.emit_event(name, payload=None, resource=None)` records any name of your own. Inside a run the resource defaults to that run and the task run is recorded; outside a run the event goes to the store, or to the server's `POST /api/events` when one holds the store.
+`cereyan.emit_event(name, payload=None, resource=None, *, wait=False)` records any name of your own. Inside a run the resource defaults to that run and the task run is recorded; outside a run the event goes to the store, or to the server's `POST /api/events` when one holds the store. With `wait=True` the call returns only once the event is stored.
 
 Names with a dot-separated prefix, such as `orders.table_empty`, match rules with `events: ["orders.*"]`.
 

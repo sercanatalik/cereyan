@@ -55,6 +55,8 @@ pub struct ReportResponse {
     pub skipped: usize,
     pub last_seq: i64,
     pub cancel: bool,
+    /// Sequences acknowledged by this report whose event the store refused.
+    pub rejected: Vec<i64>,
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -654,6 +656,7 @@ pub async fn report(
         skipped: outcome.skipped,
         last_seq: outcome.last_seq,
         cancel,
+        rejected: outcome.rejected.iter().map(|r| r.seq).collect(),
     }))
 }
 

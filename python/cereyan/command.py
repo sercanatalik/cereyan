@@ -294,8 +294,9 @@ class _Session:
     def _acknowledge(self, mark: Any) -> None:
         # Everything recorded so far reaches the server before the program is
         # told it may save its place past it.
-        if self.backend is not None:
-            self.backend.flush()
+        if self.backend is not None and not self.backend.report_ahead():
+            self._check()
+            raise CereyanError(f"the events before mark {mark!r} could not be confirmed as stored; not acknowledging it")
         try:
             self.process.stdin.write(f"{mark}\n".encode())
             self.process.stdin.flush()

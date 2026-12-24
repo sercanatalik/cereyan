@@ -231,8 +231,9 @@ def test_the_events_are_flushed_before_the_mark_is_written(monkeypatch):
     order: list[str] = []
 
     class Backend:
-        def flush(self):
+        def report_ahead(self):
             order.append("flush")
+            return True
 
         def cancel_requested(self):
             return False
@@ -249,6 +250,30 @@ def test_the_events_are_flushed_before_the_mark_is_written(monkeypatch):
     result = command.run(py(FOLLOWER), events=name, ack="mark")
     assert order == ["emit 1", "emit 2", "flush"]
     assert result.output == "saved place 2"
+
+
+def test_a_mark_is_withheld_when_its_events_are_not_stored(monkeypatch, tmp_path):
+    from cereyan import command as command_module
+    from cereyan.exceptions import CereyanError
+
+    class Backend:
+        def report_ahead(self):
+            return False
+
+        def cancel_requested(self):
+            return False
+
+    saved = tmp_path / "saved"
+    follower = "\n".join([
+        "import json, sys",
+        "print(json.dumps({'mark': 1}), flush=True)",
+        "line = sys.stdin.readline()",
+        f"line and open({str(saved)!r}, 'w').write(line)",
+    ])
+    monkeypatch.setattr(command_module, "_backend", lambda: Backend())
+    with pytest.raises(CereyanError, match="mark 1 could not be confirmed"):
+        command.run(py(follower), events=lambda message: None, ack="mark", grace=0.5)
+    assert not saved.exists()
 
 
 def test_a_timed_task_that_times_out_stops_its_program(store, tmp_path):

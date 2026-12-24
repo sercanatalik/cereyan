@@ -3,6 +3,9 @@
 ## Unreleased
 
 - **An event a running flow emits reaches the server in about a millisecond.** `emit_event` waited for the engine's next 100 ms report, so a rule on an event from a long-running flow started up to 100 ms late. The event now wakes the reporter. Events emitted in a tight loop are still sent in batches, at least 5 ms apart, and a server that is down is still retried with backoff. A flow that emits steadily, for example every 10 ms, sends more and smaller reports than before.
+- **`emit_event(..., wait=True)` returns only once the event is stored.** Without it an event is sent in the background, and an engine that dies in that moment loses it, even if the flow has already saved its place past the event. Use it before saving a stream's position. It raises `CereyanError` when the event could not be confirmed. [Events and rules](https://sercanatalik.github.io/cereyan/concepts/events-and-rules/)
+- **Fix: a mark was acknowledged for events the server did not take.** With `command.run(..., ack=...)`, a run that had been deleted or handed to another engine dropped its events and still wrote the mark back, so the program saved its place past them. The mark is now withheld and the run fails. A `once` task's start had the same gap; the task now does not execute.
+- The answer of `POST /api/engine/report` lists in `rejected` the events the store refused.
 - Building Cereyan from source now requires Rust 1.100 or newer. The repository pins Rust 1.100.1 for development and CI.
 
 ## 4.1.0 (2026-12-03)

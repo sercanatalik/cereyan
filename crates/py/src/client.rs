@@ -2,7 +2,7 @@
 //! are buffered here and flushed every 100 ms or on demand over a keep-alive
 //! connection; heartbeats ride the same thread. A custom event is sent at once.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -53,6 +53,15 @@ struct RunBuffer {
     last_contact: Option<Instant>,
     cancel: bool,
     dropped_logs: usize,
+    /// The highest sequence the server has acknowledged. Buffered events can
+    /// also be dropped (the run was deleted or handed to another engine), so an
+    /// empty buffer does not say an event was stored; this does.
+    acked: i64,
+    /// Acknowledged sequences the store would not take.
+    refused: HashSet<i64>,
+    /// Held while a report of this run is on its way, so that no two carry the
+    /// same events: the server names a refused event only the first time.
+    sending: Arc<Mutex<()>>,
 }
 
 impl RunBuffer {
@@ -270,6 +279,29 @@ impl Inner {
         }
     }
 
+    /// Whether a report of the run is on its way from another thread.
+    fn is_sending(&self, run_id: i64) -> bool {
+        let runs = self.runs.lock().unwrap_or_else(|p| p.into_inner());
+        runs.get(&run_id).is_some_and(|buf| {
+            matches!(
+                buf.sending.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            )
+        })
+    }
+
+    /// Send what is buffered and say whether the event `seq` is in the store.
+    /// Waits through outages, as `flush_run` does.
+    fn confirm(&self, run_id: i64, seq: i64) -> Result<(), String> {
+        self.flush_run(run_id, true)?;
+        let runs = self.runs.lock().unwrap_or_else(|p| p.into_inner());
+        match runs.get(&run_id) {
+            Some(buf) if buf.refused.contains(&seq) => Err("the store refused it".into()),
+            Some(buf) if buf.acked >= seq => Ok(()),
+            _ => Err("the server no longer takes reports of this run from this engine".into()),
+        }
+    }
+
     /// Send everything buffered for one run, in bounded chunks. Returns the
     /// server's cancel flag.
     fn flush_run(&self, run_id: i64, block: bool) -> Result<bool, String> {
@@ -285,6 +317,14 @@ impl Inner {
 
     /// Send one chunk. Returns (more pending, cancel flag).
     fn flush_chunk(&self, run_id: i64, block: bool) -> Result<(bool, bool), String> {
+        let sending = {
+            let runs = self.runs.lock().unwrap_or_else(|p| p.into_inner());
+            match runs.get(&run_id) {
+                Some(buf) => buf.sending.clone(),
+                None => return Ok((false, false)),
+            }
+        };
+        let _sending = sending.lock().unwrap_or_else(|p| p.into_inner());
         let events = {
             let mut runs = self.runs.lock().unwrap_or_else(|p| p.into_inner());
             let Some(buf) = runs.get_mut(&run_id) else {
@@ -314,6 +354,10 @@ impl Inner {
                 if let Some(buf) = runs.get_mut(&run_id) {
                     // Anything the server did not acknowledge stays for retry.
                     buf.pending.retain(|e| e.seq() > last_seq);
+                    buf.acked = buf.acked.max(last_seq);
+                    if let Some(refused) = value.get("rejected").and_then(Value::as_array) {
+                        buf.refused.extend(refused.iter().filter_map(Value::as_i64));
+                    }
                     buf.last_contact = Some(Instant::now());
                     buf.cancel = buf.cancel || cancel;
                     more = !buf.pending.is_empty() || !buf.logs.is_empty();
@@ -402,6 +446,11 @@ fn flusher(inner: Arc<Inner>) {
             .collect();
         let mut failed = false;
         for run_id in run_ids {
+            // A flow thread waiting out an outage for this run must not keep
+            // the reporter from the engine's other runs.
+            if inner.is_sending(run_id) {
+                continue;
+            }
             let (has_pending, needs_heartbeat) = {
                 let mut runs = inner.runs.lock().unwrap_or_else(|p| p.into_inner());
                 match runs.get_mut(&run_id) {
@@ -590,6 +639,7 @@ impl Client {
         let mut runs = self.inner.runs.lock().unwrap_or_else(|p| p.into_inner());
         let buf = runs.entry(run_id).or_default();
         buf.next_seq = buf.next_seq.max(start_seq);
+        buf.acked = buf.acked.max(start_seq);
     }
 
     /// Flush and forget a run's buffer.
@@ -722,15 +772,20 @@ impl Client {
 
     /// Buffer a custom event for the run and wake the reporter to send it: a
     /// rule may be waiting on it, and the flow may run for hours yet.
-    /// `effect` is the journal entry of a flow body's emit, as JSON.
-    #[pyo3(signature = (run_id, name, payload="{}", task_run_external_id=None, effect=None))]
+    /// `effect` is the journal entry of a flow body's emit, as JSON. With
+    /// `wait`, send it from here and return once it is stored; raises
+    /// RuntimeError when that could not be established.
+    #[pyo3(signature = (run_id, name, payload="{}", task_run_external_id=None, effect=None, wait=false))]
+    #[allow(clippy::too_many_arguments)]
     fn emit_event(
         &self,
+        py: Python<'_>,
         run_id: i64,
         name: String,
         payload: &str,
         task_run_external_id: Option<&str>,
         effect: Option<&str>,
+        wait: bool,
     ) -> PyResult<()> {
         let effect = crate::effect_mark(effect)?;
         let payload: Value = serde_json::from_str(payload)
@@ -747,7 +802,14 @@ impl Client {
             task_run_external_id: ext,
             effect,
         });
+        let seq = buf.next_seq;
         drop(runs);
+        if wait {
+            let inner = self.inner.clone();
+            return py
+                .detach(move || inner.confirm(run_id, seq))
+                .map_err(PyRuntimeError::new_err);
+        }
         self.inner.wake();
         Ok(())
     }
@@ -823,6 +885,23 @@ impl Client {
         let inner = self.inner.clone();
         py.detach(move || inner.flush_run(run_id, true))
             .map_err(PyRuntimeError::new_err)
+    }
+
+    /// Send everything buffered for a run now, waiting through outages, and
+    /// raise RuntimeError unless the server has taken all of it. `flush` returns
+    /// normally when the run is no longer this engine's and its buffer is dropped.
+    fn confirm(&self, py: Python<'_>, run_id: i64) -> PyResult<()> {
+        let inner = self.inner.clone();
+        py.detach(move || {
+            let seq = {
+                let mut runs = inner.runs.lock().unwrap_or_else(|p| p.into_inner());
+                let buf = runs.entry(run_id).or_default();
+                buf.seal_logs();
+                buf.next_seq
+            };
+            inner.confirm(run_id, seq)
+        })
+        .map_err(PyRuntimeError::new_err)
     }
 
     fn cancel_requested(&self, run_id: i64) -> bool {

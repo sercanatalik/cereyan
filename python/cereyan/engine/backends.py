@@ -73,7 +73,7 @@ class Backend:
     # `effect` is a flow-body effect's journal entry (`RunContext.effect`),
     # written in the same store write as the effect itself.
     def emit_event(self, name: str, payload_json: str, task_run_external_id: str | None, resource: dict | None,
-                   effect: dict | None = None) -> None:
+                   effect: dict | None = None, wait: bool = False) -> None:
         raise NotImplementedError
 
     def set_attributes(self, patch_json: str, effect: dict | None = None) -> None:
@@ -250,7 +250,8 @@ class StoreBackend(Backend):
     def log(self, task_run_external_id, level, logger, timestamp, message) -> None:
         self._reporter.log(task_run_external_id, level, logger, timestamp, message)
 
-    def emit_event(self, name, payload_json, task_run_external_id, resource, effect=None):
+    def emit_event(self, name, payload_json, task_run_external_id, resource, effect=None, wait=False):
+        # The store acknowledges the write itself, so there is nothing more to wait for.
         self._sync()
         self.store.append_event(name, payload_json, self.run_id, None, json.dumps(resource) if resource else None,
                                 task_run_external_id, _mark(effect))
@@ -307,10 +308,11 @@ class ReporterBackend(Backend):
         return list(self._in_doubt)
 
     def report_ahead(self) -> bool:
-        # `flush` blocks until the server acknowledged the buffer (it returns the
-        # cancel flag); a report it could not deliver raises.
+        # `confirm` blocks until the server acknowledged the buffer. It raises for
+        # a report it could not deliver, and for one the server would not take
+        # because the run was deleted or handed to another engine.
         try:
-            self.client.flush(self.run_id)
+            self.client.confirm(self.run_id)
         except Exception:  # noqa: BLE001
             return False
         return True
@@ -382,8 +384,11 @@ class ReporterBackend(Backend):
     def log(self, task_run_external_id, level, logger, timestamp, message) -> None:
         self.client.log(self.run_id, task_run_external_id, level, logger, timestamp, message)
 
-    def emit_event(self, name, payload_json, task_run_external_id, resource, effect=None):
-        self.client.emit_event(self.run_id, name, payload_json, task_run_external_id, _mark(effect))
+    def emit_event(self, name, payload_json, task_run_external_id, resource, effect=None, wait=False):
+        try:
+            self.client.emit_event(self.run_id, name, payload_json, task_run_external_id, _mark(effect), wait)
+        except RuntimeError as exc:
+            raise CereyanError(f"event {name!r} could not be confirmed as stored: {exc}") from None
 
     def set_attributes(self, patch_json, effect=None):
         # The body is the attributes themselves, so the journal entry rides in the query.

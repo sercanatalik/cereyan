@@ -22,7 +22,8 @@ from . import _core, context
 from .params import to_json_value
 
 
-def emit_event(name: str, payload: dict | None = None, resource: dict | None = None) -> None:
+def emit_event(name: str, payload: dict | None = None, resource: dict | None = None, *,
+               wait: bool = False) -> None:
     """Record an event. Inside a run the resource defaults to that run; outside a
     run the event goes straight to the store or, when a server is up, to its API.
 
@@ -30,7 +31,19 @@ def emit_event(name: str, payload: dict | None = None, resource: dict | None = N
     reserved prefix (see ``cereyan.events.RESERVED_PREFIXES``) that the engine does not
     emit, which is always a mistake rather than a custom event.
 
+    Args:
+        name: The event's name, for example ``"orders.ready"``.
+        payload: Data a rule's condition and templates can read.
+        resource: What the event is about, outside a run.
+        wait: Return only once the event is stored. Without it, a run on a server
+            sends the event in the background, and an engine that dies in that
+            moment loses it. Use it before recording elsewhere that the event was
+            handed over, such as saving a stream's position. While the server is
+            unreachable the call blocks and retries for up to ten minutes.
+
     Raises:
+        CereyanError: With ``wait``, when the event could not be confirmed as
+            stored. It may still arrive, so emitting it again can record it twice.
         ValueError: When the name is empty, not a string, or shadows the
             engine's own namespace.
     """
@@ -48,7 +61,7 @@ def emit_event(name: str, payload: dict | None = None, resource: dict | None = N
         if not perform:
             _log_skip(f"event {name}")
             return
-        run.backend.emit_event(name, body, task.id if task is not None else None, resource, mark)
+        run.backend.emit_event(name, body, task.id if task is not None else None, resource, mark, wait)
         run.remember_effect(mark)
         return
     from . import client as client_module, engine

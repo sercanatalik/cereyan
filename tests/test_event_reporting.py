@@ -1,9 +1,11 @@
-"""A custom event leaves the engine at once, without hammering a server that is down."""
+"""A custom event leaves the engine at once, without hammering a server that is down,
+and with ``wait=True`` is stored before the flow goes on."""
 
 from __future__ import annotations
 
 import json
 import statistics
+import textwrap
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,13 +13,20 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from cereyan import _core
+from cereyan.engine.backends import ReporterBackend
+from cereyan.exceptions import CereyanError
+from server_helpers import ServerProcess
 
 
 class FakeServer:
-    """Records when each report arrives; answers 500 while `down`."""
+    """Records when each report arrives; answers 500 while `down`, 409 once the
+    run is `taken` by another engine, and names the events it `refuses`."""
 
     def __init__(self) -> None:
         self.down = False
+        self.taken = False
+        self.refuses: set[int] = set()
+        self.hold: threading.Event | None = None
         self.reports = 0
         self.arrived: dict[int, float] = {}
         fake = self
@@ -33,13 +42,18 @@ class FakeServer:
                 answer: dict = {}
                 if self.path == "/api/engine/report":
                     fake.reports += 1
-                    if not fake.down:
+                    if fake.hold is not None:
+                        fake.hold.wait(10)
+                    if fake.taken:
+                        answer = {"stale_lease": True}
+                    elif not fake.down:
                         now = time.monotonic()
                         for event in body["events"]:
                             fake.arrived.setdefault(event["payload"]["id"], now)
-                        answer = {"last_seq": body["events"][-1]["seq"]}
+                        seqs = [event["seq"] for event in body["events"]]
+                        answer = {"last_seq": seqs[-1], "rejected": sorted(fake.refuses & set(seqs))}
                 data = json.dumps(answer).encode()
-                self.send_response(500 if fake.down else 200)
+                self.send_response(500 if fake.down else 409 if fake.taken else 200)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
@@ -103,3 +117,70 @@ def test_emitting_does_not_cut_short_the_backoff_from_a_failing_server(reporting
     server.down = False
     client.flush(1)
     assert len(server.arrived) == i
+
+
+def _wait(client, i: int, name: str = "test.ping") -> None:
+    ReporterBackend(client, 1).emit_event(name, json.dumps({"id": i}), None, None, wait=True)
+
+
+def test_a_waited_event_returns_only_once_the_server_has_it(reporting):
+    server, client = reporting
+    server.hold = threading.Event()
+    returned = threading.Event()
+    thread = threading.Thread(target=lambda: (_wait(client, 0), returned.set()), daemon=True)
+    thread.start()
+    assert not returned.wait(0.3)
+    server.hold.set()
+    assert returned.wait(5)
+    assert 0 in server.arrived
+
+
+def test_a_waited_event_is_not_confirmed_when_another_engine_has_the_run(reporting):
+    server, client = reporting
+    server.taken = True
+    with pytest.raises(CereyanError, match="no longer takes reports"):
+        _wait(client, 0)
+    assert ReporterBackend(client, 1).report_ahead() is False
+
+
+def test_a_waited_event_the_store_refuses_is_not_confirmed(reporting):
+    server, client = reporting
+    _wait(client, 0)
+    server.refuses = {2}
+    with pytest.raises(CereyanError, match="refused"):
+        _wait(client, 1)
+    _wait(client, 2)
+
+
+def test_report_ahead_with_nothing_reported_is_true(reporting):
+    _, client = reporting
+    client.begin_run(2, 7)
+    assert ReporterBackend(client, 2, 7).report_ahead() is True
+
+
+def test_a_waited_event_outlives_an_engine_that_dies_after_it(isolated_home, write_module):
+    from cereyan import engine
+
+    module = textwrap.dedent("""
+        import os
+        from cereyan import App, emit_event
+        app = App("dying")
+
+        @app.flow
+        def dies():
+            emit_event("stream.alert", {"id": 1}, wait=True)
+            os._exit(9)
+    """)
+    engine.close_store()
+    srv = ServerProcess(str(isolated_home), str(write_module("dying", module).parent))
+    try:
+        flow_id = next(f["id"] for f in srv.client.flows() if f["name"] == "dies")
+        srv.client._request("POST", f"/api/flows/{flow_id}/runs", body={"parameters": {}})
+        until = time.time() + 20
+        items = []
+        while time.time() < until and not items:
+            items = srv.client._request("GET", "/api/events?name=stream.alert&limit=10")["items"]
+            time.sleep(0.05)
+        assert [e["payload"]["id"] for e in items] == [1]
+    finally:
+        srv.stop()

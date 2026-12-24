@@ -2693,6 +2693,8 @@ export interface components {
             cancel: boolean;
             /** Format: int64 */
             last_seq: number;
+            /** @description Sequences acknowledged by this report whose event the store refused. */
+            rejected: number[];
             skipped: number;
         };
         ResetBody: {

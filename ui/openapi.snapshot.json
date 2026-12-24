@@ -3296,6 +3296,14 @@
             "format": "int64",
             "type": "integer"
           },
+          "rejected": {
+            "description": "Sequences acknowledged by this report whose event the store refused.",
+            "items": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": "array"
+          },
           "skipped": {
             "minimum": 0,
             "type": "integer"
@@ -3305,7 +3313,8 @@
           "applied",
           "skipped",
           "last_seq",
-          "cancel"
+          "cancel",
+          "rejected"
         ],
         "type": "object"
       },
