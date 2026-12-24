@@ -1,6 +1,6 @@
 //! Engine-side HTTP client and batched reporter. Task transitions and logs
 //! are buffered here and flushed every 100 ms or on demand over a keep-alive
-//! connection; heartbeats ride the same thread.
+//! connection; heartbeats ride the same thread. A custom event is sent at once.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,6 +15,9 @@ use pyo3::prelude::*;
 use serde_json::{json, Value};
 
 const FLUSH_INTERVAL: Duration = Duration::from_millis(100);
+/// Least time between the end of one round of reports and a woken one. An event
+/// on its own leaves at once; a flow emitting in a tight loop still batches.
+const WAKE_GAP: Duration = Duration::from_millis(5);
 /// Buffered events of one run above which the reporter is woken at once
 /// instead of at its next interval, so a run that makes task runs faster than
 /// the interval reports in steady batches and holds little unsent.
@@ -158,12 +161,25 @@ fn is_stale_lease(status: u16, value: &Value) -> bool {
 }
 
 impl Inner {
-    /// Wait out the reporter's interval, or less when it is woken.
-    fn rest(&self, interval: Duration) {
+    /// Wait out the reporter's interval, or less when it is woken, but no less
+    /// than `WAKE_GAP`. While reports are failing (`backoff` is not zero) only
+    /// closing the client cuts the wait short, so a flow that keeps emitting
+    /// does not hammer a server that is down.
+    fn rest(&self, backoff: Duration) {
         let (lock, signal) = &self.wake;
+        let closing = || self.stop.load(Ordering::SeqCst);
+        let floor = if backoff.is_zero() {
+            WAKE_GAP
+        } else {
+            FLUSH_INTERVAL + backoff
+        };
         let woken = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let (woken, _) = signal
+            .wait_timeout_while(woken, floor, |_| !closing())
+            .unwrap_or_else(|p| p.into_inner());
+        let rest = (FLUSH_INTERVAL + backoff).saturating_sub(floor);
         let (mut woken, _) = signal
-            .wait_timeout_while(woken, interval, |woken| !*woken)
+            .wait_timeout_while(woken, rest, |woken| !*woken && !closing())
             .unwrap_or_else(|p| p.into_inner());
         *woken = false;
     }
@@ -376,7 +392,7 @@ impl Inner {
 fn flusher(inner: Arc<Inner>) {
     let mut backoff = Duration::from_millis(0);
     while !inner.stop.load(Ordering::SeqCst) {
-        inner.rest(FLUSH_INTERVAL + backoff);
+        inner.rest(backoff);
         let run_ids: Vec<i64> = inner
             .runs
             .lock()
@@ -704,7 +720,8 @@ impl Client {
         Ok(text)
     }
 
-    /// Buffer a custom event for the run.
+    /// Buffer a custom event for the run and wake the reporter to send it: a
+    /// rule may be waiting on it, and the flow may run for hours yet.
     /// `effect` is the journal entry of a flow body's emit, as JSON.
     #[pyo3(signature = (run_id, name, payload="{}", task_run_external_id=None, effect=None))]
     fn emit_event(
@@ -730,6 +747,8 @@ impl Client {
             task_run_external_id: ext,
             effect,
         });
+        drop(runs);
+        self.inner.wake();
         Ok(())
     }
 

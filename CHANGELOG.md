@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **An event a running flow emits reaches the server in about a millisecond.** `emit_event` waited for the engine's next 100 ms report, so a rule on an event from a long-running flow started up to 100 ms late. The event now wakes the reporter. Events emitted in a tight loop are still sent in batches, at least 5 ms apart, and a server that is down is still retried with backoff. A flow that emits steadily, for example every 10 ms, sends more and smaller reports than before.
 - Building Cereyan from source now requires Rust 1.100 or newer. The repository pins Rust 1.100.1 for development and CI.
 
 ## 4.1.0 (2026-12-03)

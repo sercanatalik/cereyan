@@ -34,6 +34,8 @@
                           └────────────────────────────────┘
 ```
 
+A custom event does not wait for the 100 ms flush: `emit_event` wakes the reporter, which sends it with everything else buffered. Woken reports are at least 5 ms apart, so a tight loop still batches.
+
 ## Crates
 
 | Crate | Role |
