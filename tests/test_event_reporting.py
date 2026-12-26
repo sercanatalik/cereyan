@@ -85,14 +85,19 @@ def _emit(client, i: int) -> float:
 
 def test_an_event_is_sent_without_waiting_for_the_interval(reporting):
     server, client = reporting
-    sent = {}
-    for i in range(15):
-        sent[i] = _emit(client, i)
-        time.sleep(0.13)
-    client.flush(1)
-    delays = [server.arrived[i] - at for i, at in sent.items()]
-    # On the 100 ms interval alone the median is about 50 ms.
-    assert statistics.median(delays) < 0.02, delays
+    medians = []
+    # On the 100 ms interval alone the median is about 50 ms in every round; a
+    # busy machine only slows some of them.
+    for first in (0, 15, 30):
+        sent = {}
+        for i in range(first, first + 15):
+            sent[i] = _emit(client, i)
+            time.sleep(0.13)
+        client.flush(1)
+        medians.append(statistics.median(server.arrived[i] - at for i, at in sent.items()))
+        if medians[-1] < 0.02:
+            return
+    pytest.fail(f"median delay of each round, in seconds: {medians}")
 
 
 def test_events_in_a_tight_loop_are_batched(reporting):

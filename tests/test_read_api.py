@@ -123,7 +123,16 @@ def logs(srv, run_id, **query):
 def test_a_log_is_read_from_its_end_with_its_total(srv):
     run = srv.client.run("chatty", n=50)
     srv.wait_run(run["id"])
-    whole = logs(srv, run["id"], limit=1000)
+    # The engine logs this line once the run is Completed, so it comes last and
+    # can land after the state does.
+    last_line = f"run {run['name']} completed"
+    deadline = time.time() + 10
+    while True:
+        whole = logs(srv, run["id"], limit=1000)
+        if whole["items"][-1]["message"] == last_line or time.time() > deadline:
+            break
+        time.sleep(0.05)
+    assert whole["items"][-1]["message"] == last_line
     lines = [row["message"] for row in whole["items"]]
     assert whole["total"] == len(lines) >= 50
     # The tail: newest first, with a cursor to what came before.
