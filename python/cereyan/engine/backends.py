@@ -293,6 +293,9 @@ class ReporterBackend(Backend):
         self._artifact_ids: dict = {}
         self._checkpoints = {c["dynamic_key"]: c for c in (checkpoints or [])}
         self._effects = list(effects or [])
+        # What starts from here on is the run's own; see `stop_leftovers`.
+        self._began = _core.start_clock()
+        self._swept = False
         client.begin_run(run_id, report_seq)
 
     def checkpoints(self) -> dict[str, dict]:
@@ -346,11 +349,27 @@ class ReporterBackend(Backend):
             raise CereyanError(f"task_state list was refused ({status}): {text}")
         return json.loads(text)
 
+    def stop_leftovers(self) -> None:
+        """Stop what the run left running, once, if it is being cancelled. Its
+        end is reported after this, since that frees its resources."""
+        if self._swept or not self.cancel_requested():
+            return
+        self._swept = True
+        from .leftovers import stop_started_since
+
+        stop_started_since(self._began)
+
     def transition_run(self, state_type, name=None, message=None, details=None) -> dict:
+        if state_type in ("Cancelled", "Completed", "Failed"):
+            self.stop_leftovers()
         accepted, body = self.client.transition_run(self.run_id, state_type, name, message, _details(details))
         data = json.loads(body) if body else {}
         if not accepted:
             raise RunRejected(data.get("reason", "rejected"), data.get("current"))
+        if state_type in ("Cancelled", "Completed", "Failed", "Paused"):
+            # Over: a run that ended by itself keeps the programs it left, even
+            # if the server answers a later report of it with a stop.
+            self._swept = True
         return data.get("state", data)
 
     def create_task_run(self, name, task_key, dynamic_key, parents=None, pass_=0, once=False):

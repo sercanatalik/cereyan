@@ -130,7 +130,7 @@ assert watch_the_stream() == "saved place 1"
 
 ## Stop a program
 
-When the run is cancelled or times out, or the call's own `timeout` passes, the program's standard input is closed, it is sent SIGTERM, and it is killed `grace` seconds later (default 5) if it is still running. A call past its `timeout` raises `command.TimedOut`, which a task's `retries` treat like any other failure.
+When the run is cancelled or times out, or the call's own `timeout` passes, the program's standard input is closed, it is sent SIGTERM, and it is killed `grace` seconds later (default 5) if it is still running. A cancel also stops [the programs it started itself](retries-timeouts-crashes.md#stop-the-programs-a-run-started). A call past its `timeout` raises `command.TimedOut`, which a task's `retries` treat like any other failure.
 
 ```python
 import sys

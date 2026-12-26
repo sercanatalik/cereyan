@@ -188,6 +188,9 @@ def execute_work(client: _core.Client, work: dict, module, import_error: str | N
             pass  # recorded as Failed by execute_run
         finally:
             watcher.stop()
+            # A cancelled run whose end was never reported is over when the
+            # engine asks for work again.
+            backend.stop_leftovers()
     finally:
         backend.close()
 

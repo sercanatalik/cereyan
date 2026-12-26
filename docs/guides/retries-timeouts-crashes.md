@@ -166,7 +166,7 @@ The rerun also carries the rest of what the crashed run knew: values its tasks s
 
 A program a flow starts with `subprocess` does not outlive its engine being stopped. Each engine leads a process group of its own, and a program it starts joins that group. When the server or a worker terminates or kills an engine (a cancel or a timeout the engine did not stop at once, or an engine that would not exit), the signal goes to the whole group. When an engine dies while it executes a run, from an out-of-memory kill for example, the server kills what is left of its group before the crash rerun starts, so the rerun never runs beside the program the crashed run started.
 
-An ordinary cancel or timeout does not get that far: it raises in the flow, and `subprocess.run` ends its program on the way out. The group signal is for the cases where the engine itself has to be stopped.
+An ordinary cancel does not stop the engine: it raises in the flow, and `subprocess.run` ends its program on the way out. Before the engine reports the run `Cancelled`, it stops every other program the run started that is still in the group, such as one started by that program: SIGTERM, then SIGKILL 5 seconds later (or after the `grace` of a [`command.run`](run-a-program.md#stop-a-program) the cancel interrupted, when that is longer). The run's resources are freed only then, so the next run that needs them never starts beside a program of the cancelled one. On Windows, programs started by the run's own programs are not stopped by an ordinary cancel.
 
 A program that must keep running after its run ends, such as a helper service, has to leave the group:
 
@@ -178,7 +178,7 @@ helper = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True
 helper.wait()
 ```
 
-A program left in the group by a run that completed is not signalled when its engine later retires on its own. On Windows the engine's process tree is ended along with it, but the processes a crashed engine left cannot be found afterwards.
+A program left in the group by a run that completed is not signalled when its engine later retires on its own, nor when a later run of the engine is cancelled. On Windows the engine's process tree is ended along with it, but the processes a crashed engine left cannot be found afterwards.
 
 ## See what happened
 

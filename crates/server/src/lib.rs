@@ -15,7 +15,7 @@ pub mod health;
 mod index;
 pub mod mcp;
 pub mod metrics;
-mod process;
+pub mod process;
 mod retention;
 pub mod rules;
 mod scheduler;

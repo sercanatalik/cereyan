@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Fix: a cancelled run could leave a program running beside the next one.** A cancel stopped the program a flow was waiting for, but not a program that one had started, and the run's `resources` were free for the next run meanwhile. Before the engine reports a run `Cancelled` it now stops everything the run started, with SIGTERM and 5 seconds later SIGKILL. A program started with `start_new_session=True` keeps running, as before. Not on Windows, where only the program itself is stopped.
+
 ## 4.2.1 (2026-12-26)
 
 - **Listing a project's latest runs no longer slows down as its history grows.** `GET /api/runs`, the Runs page and the MCP tool `list_runs`, filtered by project, group or flow name, read and sorted every run of the matching flows to show one page. They now read only the newest runs of each flow or, with a start time to search from, only the runs since then. Searches by run name, tag, parameter or attribute still read the runs they search.

@@ -813,6 +813,25 @@ fn rule_matches(when: &str, event: &str, run: &str) -> PyResult<bool> {
     Ok(cereyan_rules::matches(&m, &e, &ctx))
 }
 
+/// The present on the clock `started_since` compares start times with.
+#[pyfunction]
+fn start_clock() -> i64 {
+    cereyan_server::process::start_clock()
+}
+
+/// The running programs in this process's own group that started at or after
+/// `since`, without this process. Empty when it leads no group of its own.
+#[pyfunction]
+fn started_since(since: i64) -> Vec<u32> {
+    let own = std::process::id();
+    if !cereyan_server::process::leads_own_group() {
+        return Vec::new();
+    }
+    let mut pids = cereyan_server::process::started_since(own, since);
+    pids.retain(|&pid| pid != own);
+    pids
+}
+
 /// Current time in microseconds since the Unix epoch, UTC.
 #[pyfunction]
 fn now_micros() -> i64 {
@@ -910,6 +929,8 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<client::Client>()?;
     m.add_class::<local::LocalReporter>()?;
     m.add_function(wrap_pyfunction!(now_micros, m)?)?;
+    m.add_function(wrap_pyfunction!(start_clock, m)?)?;
+    m.add_function(wrap_pyfunction!(started_since, m)?)?;
     m.add_function(wrap_pyfunction!(new_id, m)?)?;
     m.add_function(wrap_pyfunction!(state_types, m)?)?;
     m.add_function(wrap_pyfunction!(state_names, m)?)?;

@@ -49,6 +49,9 @@ RESULT_LINES = 1000
 # How often the wait checks for a cancel or a timeout, in seconds.
 POLL = 0.05
 
+# The grace of every program being followed now, by session.
+_graces: dict[int, float] = {}
+
 Events = Union[str, Callable[[dict], "tuple[str, dict] | None"], None]
 
 
@@ -195,6 +198,11 @@ class Tool:
         return f"Tool({self.program!r})"
 
 
+def longest_grace() -> float:
+    """The longest ``grace`` of the programs running now; 0 without any."""
+    return max(list(_graces.values()), default=0.0)
+
+
 class _Session:
     """One program, read on two threads and handled on the caller's."""
 
@@ -231,6 +239,7 @@ class _Session:
     def follow(self, stdin: str | None, exit_codes: Mapping[int, Any] | None) -> Result:
         import queue
 
+        _graces[id(self)] = self.grace
         try:
             if stdin is not None:
                 threading.Thread(target=self._feed, args=(stdin,), daemon=True).start()
@@ -255,6 +264,8 @@ class _Session:
         except BaseException:
             self._stop()
             raise
+        finally:
+            _graces.pop(id(self), None)
         return self._outcome(self.process.returncode, exit_codes)
 
     def _feed(self, text: str) -> None:

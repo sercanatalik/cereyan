@@ -3,16 +3,17 @@ the server, and a cancel stops the program, from a flow or a task."""
 
 from __future__ import annotations
 
+import subprocess
 import sys
 import time
 
 import pytest
 
-from server_helpers import ServerProcess, is_alive
+from server_helpers import ServerProcess, is_alive, kill
 
 FLOWS = '''
-import json, sys
-from cereyan import App, command, task
+import json, os, subprocess, sys, time
+from cereyan import App, command, get_run_logger, task
 
 app = App("cmd")
 PY = sys.executable
@@ -48,6 +49,56 @@ def stubborn_task(path: str):
 @app.flow
 def resists_in_a_task(path: str):
     stubborn_task(path)
+
+
+# Starts a program of its own that writes its pid and, given "deaf", ignores SIGTERM.
+LEAF = ("import os, signal, sys, time\\n"
+        "if sys.argv[2] == 'deaf': signal.signal(signal.SIGTERM, signal.SIG_IGN)\\n"
+        "open(sys.argv[1] + '.new', 'w').write(str(os.getpid()))\\n"
+        "os.rename(sys.argv[1] + '.new', sys.argv[1])\\n"
+        "time.sleep(600)")
+TREE = "import subprocess, sys\\nsubprocess.run([sys.executable, '-c', *sys.argv[1:]])"
+
+
+def tree(path, how="hears"):
+    return [PY, "-c", TREE, LEAF, path, how]
+
+
+@task(timeout_seconds=600)
+def tree_task(path: str):
+    command.run(tree(path), grace=1)
+
+
+@app.flow(resources={"writer": 1})
+def writer(path: str, way: str):
+    if way == "subprocess":
+        subprocess.run(tree(path))
+    elif way == "command":
+        command.run(tree(path), grace=1)
+    elif way == "task":
+        tree_task(path)
+    elif way == "deaf":
+        subprocess.run(tree(path, "deaf"))
+    elif way == "swallowed":
+        try:
+            subprocess.run(tree(path))
+        except KeyboardInterrupt:
+            pass
+
+
+@app.flow(resources={"writer": 1})
+def next_writer(path: str):
+    """Whether the program of the run before is still running."""
+    pid = open(path).read()
+    stat = subprocess.run(["ps", "-o", "stat=", "-p", pid], capture_output=True, text=True).stdout.strip()
+    get_run_logger().info("alive" if stat and not stat.startswith("Z") else "gone")
+
+
+@app.flow
+def leaves_a_helper(path: str, own_session: bool = False, wait: bool = False):
+    subprocess.Popen([PY, "-c", LEAF, path, "hears"], start_new_session=own_session)
+    while wait or not os.path.exists(path):
+        time.sleep(0.02)
 '''
 
 
@@ -118,3 +169,56 @@ def test_a_cancel_stops_a_program_that_ignores_sigterm(srv, tmp_path, flow):
         while is_alive(program) and time.time() < end:
             time.sleep(0.05)
         assert not is_alive(program)
+
+
+def runs(pid: int) -> bool:
+    """`is_alive`, but not for a program that ended and whose parent, the engine,
+    has not asked after it since."""
+    stat = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+    return bool(stat) and not stat.startswith("Z")
+
+
+def said(srv, run_id) -> list[str]:
+    return [entry["message"] for entry in srv.client.logs(run_id)["items"]]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no process groups to search")
+@pytest.mark.parametrize("way", ["subprocess", "command", "task", "deaf", "swallowed"])
+def test_a_cancelled_run_is_over_only_once_all_it_started_is(srv, tmp_path, way):
+    path = tmp_path / "leaf.pid"
+    run_id = srv.client.run("writer", project="cmd", path=str(path), way=way)["id"]
+    leaf = pid_in(path)
+    try:
+        after = srv.client.run("next_writer", project="cmd", path=str(path))["id"]
+        srv.client.cancel(run_id)
+        done = srv.wait_run(run_id, timeout=25)
+        assert done["state"]["type"] == "Cancelled", done["state"]
+        assert srv.wait_run(after)["state"]["type"] == "Completed"
+        assert "gone" in said(srv, after), said(srv, after)
+        assert not is_alive(leaf)
+    finally:
+        if is_alive(leaf):
+            kill(leaf)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no process groups to search")
+def test_a_cancel_spares_helpers_that_are_not_the_runs(srv, tmp_path):
+    """One left by an earlier run of the same engine that completed, and one the
+    cancelled run started in a session of its own."""
+    earlier, own, mine = tmp_path / "earlier", tmp_path / "own", tmp_path / "mine"
+    helpers = []
+    try:
+        first = srv.client.run("leaves_a_helper", project="cmd", path=str(earlier))["id"]
+        engine = srv.wait_run(first)["engine_pid"]
+        helpers.append(pid_in(earlier))
+        for path, own_session in ((own, True), (mine, False)):
+            run_id = srv.client.run("leaves_a_helper", project="cmd", path=str(path), own_session=own_session, wait=True)["id"]
+            helpers.append(pid_in(path))
+            srv.client.cancel(run_id)
+            done = srv.wait_run(run_id, timeout=25)
+            assert done["state"]["type"] == "Cancelled" and done["engine_pid"] == engine, done
+        assert [runs(pid) for pid in helpers] == [True, True, False]
+    finally:
+        for pid in helpers:
+            if is_alive(pid):
+                kill(pid)

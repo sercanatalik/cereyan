@@ -26,6 +26,17 @@ fn leads_another_group(pid: libc::pid_t) -> bool {
     pid > 1 && unsafe { libc::getpgid(pid) == pid && libc::getpgrp() != pid }
 }
 
+/// Whether this process leads a process group, as an engine does.
+#[cfg(unix)]
+pub fn leads_own_group() -> bool {
+    unsafe { libc::getpgrp() == libc::getpid() }
+}
+
+#[cfg(not(unix))]
+pub fn leads_own_group() -> bool {
+    false
+}
+
 /// Send `sig` to an engine and every process still in its group, or to the
 /// engine alone when it does not lead a group of its own.
 #[cfg(unix)]
@@ -83,6 +94,104 @@ pub fn kill_leftovers(pid: u32) {
 /// Windows cannot find a dead process's children by its id: nothing to do.
 #[cfg(windows)]
 pub fn kill_leftovers(_pid: u32) {}
+
+/// The present on the clock [`started_since`] compares start times with: wall
+/// time in microseconds on macOS, clock ticks since boot on Linux.
+#[cfg(target_os = "macos")]
+pub fn start_clock() -> i64 {
+    cereyan_core::now_micros()
+}
+
+#[cfg(target_os = "linux")]
+pub fn start_clock() -> i64 {
+    let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+    let hz = unsafe {
+        libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut now);
+        libc::sysconf(libc::_SC_CLK_TCK)
+    } as i64;
+    now.tv_sec as i64 * hz + now.tv_nsec as i64 * hz / 1_000_000_000
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn start_clock() -> i64 {
+    0
+}
+
+/// The processes of group `group` that started at or after `since` (from
+/// [`start_clock`]) and still run. Zombies are left out. Empty where a group's
+/// members cannot be listed.
+#[cfg(target_os = "macos")]
+pub fn started_since(group: u32, since: i64) -> Vec<u32> {
+    let mut pids: Vec<libc::pid_t> = vec![0; 256];
+    loop {
+        let bytes = std::mem::size_of_val(pids.as_slice()) as libc::c_int;
+        let n = unsafe {
+            libc::proc_listpgrppids(group as libc::pid_t, pids.as_mut_ptr().cast(), bytes)
+        };
+        let n = usize::try_from(n).unwrap_or(0);
+        // A full buffer may have left some out.
+        if n < pids.len() {
+            pids.truncate(n);
+            break;
+        }
+        pids = vec![0; pids.len() * 2];
+    }
+    pids.into_iter()
+        .filter(|&pid| {
+            let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+            let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+            let n = unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    libc::PROC_PIDTBSDINFO,
+                    0,
+                    &mut info as *mut _ as *mut libc::c_void,
+                    size,
+                )
+            };
+            let started = info.pbi_start_tvsec as i64 * 1_000_000 + info.pbi_start_tvusec as i64;
+            n == size
+                && info.pbi_pgid == group
+                && info.pbi_status != libc::SZOMB
+                && started >= since
+        })
+        .map(|pid| pid as u32)
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+pub fn started_since(group: u32, since: i64) -> Vec<u32> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|pid| {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| stat_group_and_start(&stat))
+                .is_some_and(|(g, started)| g == group && started >= since)
+        })
+        .collect()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn started_since(_group: u32, _since: i64) -> Vec<u32> {
+    Vec::new()
+}
+
+/// The process group and start time (ticks since boot) in the text of
+/// `/proc/<pid>/stat`, or `None` for a zombie. The program's name, in
+/// brackets, may itself hold spaces and brackets.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn stat_group_and_start(stat: &str) -> Option<(u32, i64)> {
+    let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+    if matches!(*fields.first()?, "Z" | "X") {
+        return None;
+    }
+    Some((fields.get(2)?.parse().ok()?, fields.get(19)?.parse().ok()?))
+}
 
 /// Resident memory of `pid` in bytes, or `None` where it cannot be read (the
 /// process is gone, or the platform is not Linux or macOS).
@@ -176,6 +285,34 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         false
+    }
+
+    #[test]
+    fn stat_is_read_past_a_name_with_brackets() {
+        let stat = "42 (a) b (c)) S 1 40 40 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 98765 0 0";
+        assert_eq!(stat_group_and_start(stat), Some((40, 98765)));
+        assert_eq!(stat_group_and_start(&stat.replace(") S ", ") Z ")), None);
+        assert_eq!(stat_group_and_start("42 (a) S 1"), None);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_group_lists_what_started_since() {
+        let before = start_clock();
+        let (mut shell, sleep) = leader_with_a_child();
+        let listed = started_since(shell.id(), before);
+        assert!(
+            listed.contains(&sleep) && listed.contains(&shell.id()),
+            "{listed:?}"
+        );
+        // Past the clock's resolution, nothing in the group is that new.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(started_since(shell.id(), start_clock()).is_empty());
+        kill(shell.id());
+        // Dead and not yet waited for: a zombie is not running.
+        assert!(gone(sleep));
+        assert!(started_since(shell.id(), before).is_empty());
+        shell.wait().unwrap();
     }
 
     #[cfg(unix)]
