@@ -586,6 +586,110 @@ fn seed_runs(store: &Store, flows: &[i64], total: usize) {
     tx.commit().unwrap();
 }
 
+/// Every page of a project, group or flow-name listing holds the runs, in the
+/// order, that a plain read of the whole table gives.
+#[test]
+fn a_project_page_holds_the_runs_a_whole_read_gives() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    let (a, b) = (flow(&store, "p", "a"), flow(&store, "p", "b"));
+    let (quiet, other) = (flow(&store, "p", "quiet"), flow(&store, "q", "a"));
+    flow(&store, "p", "never ran");
+    // `quiet` has only the oldest runs, `b` a burst in the middle.
+    seed_runs(&store, &[quiet], 7);
+    seed_runs(&store, &[a, other], 40);
+    seed_runs(&store, &[b], 25);
+    seed_runs(&store, &[other, a, a], 30);
+    let conn = rusqlite::Connection::open(store.home().join("db.sqlite")).unwrap();
+    // Every fifth run never started.
+    conn.execute_batch(
+        "UPDATE run SET state_type = 'Failed', state_name = 'Failed' WHERE id % 3 = 0;
+         UPDATE run SET start_time = NULL WHERE id % 5 = 0;",
+    )
+    .unwrap();
+    let whole = |condition: &str, order: &str| -> Vec<i64> {
+        conn.prepare(&format!(
+            "SELECT r.id FROM run r JOIN flow f ON f.id = r.flow_id WHERE {condition} ORDER BY +r.id {order}"
+        ))
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    };
+    let project = |p: &str| ListRunsFilter {
+        project: Some(p.into()),
+        ..Default::default()
+    };
+    let cases = [
+        (project("p"), "f.project = 'p'"),
+        (project("nowhere"), "0"),
+        (
+            ListRunsFilter {
+                group: Some("p".into()),
+                ..Default::default()
+            },
+            "f.project = 'p'",
+        ),
+        (
+            ListRunsFilter {
+                flow: Some("a".into()),
+                ..Default::default()
+            },
+            "f.name = 'a'",
+        ),
+        (
+            ListRunsFilter {
+                state_type: Some("Failed".into()),
+                ..project("p")
+            },
+            "f.project = 'p' AND r.state_type = 'Failed'",
+        ),
+        (
+            ListRunsFilter {
+                start_after: Some(12),
+                start_before: Some(28),
+                ..project("p")
+            },
+            "f.project = 'p' AND r.created_at BETWEEN 12 AND 28",
+        ),
+        (
+            ListRunsFilter {
+                state_type: Some("Failed".into()),
+                start_after: Some(5),
+                ..project("p")
+            },
+            "f.project = 'p' AND r.state_type = 'Failed' AND r.created_at >= 5",
+        ),
+    ];
+    for (filter, condition) in cases {
+        for (sort, order) in [("created_desc", "DESC"), ("created_asc", "ASC")] {
+            let expected = whole(condition, order);
+            for limit in [1, 7, 50, 500] {
+                let mut got = Vec::new();
+                let mut cursor = None;
+                loop {
+                    let page = store
+                        .list_runs(&ListRunsFilter {
+                            sort: Some(sort.into()),
+                            limit: Some(limit),
+                            cursor,
+                            ..filter.clone()
+                        })
+                        .unwrap();
+                    assert!(page.items.len() <= limit);
+                    got.extend(page.items.iter().map(|r| r.id));
+                    cursor = page.next_cursor;
+                    if cursor.is_none() {
+                        break;
+                    }
+                }
+                assert_eq!(got, expected, "{condition}, {sort}, limit {limit}");
+            }
+        }
+    }
+}
+
 fn latest_runs_timing(total: usize) {
     let dir = TempDir::new().unwrap();
     let store = open(&dir);

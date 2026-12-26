@@ -791,6 +791,13 @@ impl Store {
     /// The runs a filter selects, as the conditions over `run r JOIN flow f`:
     /// what the runs list and the run summary both read.
     fn runs_matching(filter: &ListRunsFilter) -> Query {
+        let mut q = Self::flows_matching(filter);
+        Self::push_run_conditions(&mut q, filter);
+        q
+    }
+
+    /// The part of a runs filter that is about the flow, over `flow f`.
+    fn flows_matching(filter: &ListRunsFilter) -> Query {
         let mut q = Query::new();
         if let Some(p) = &filter.project {
             q.push("f.project = ?", SqlValue::Text(p.clone()));
@@ -804,6 +811,12 @@ impl Store {
         if let Some(f) = &filter.flow {
             q.push("f.name = ?", SqlValue::Text(f.clone()));
         }
+        q
+    }
+
+    /// The part of a runs filter that is about the run itself, over `run r`.
+    /// Returns the earliest start it lets through, when it sets one.
+    fn push_run_conditions(q: &mut Query, filter: &ListRunsFilter) -> Option<i64> {
         if let Some(id) = filter.flow_id {
             q.push("r.flow_id = ?", SqlValue::Integer(id));
         }
@@ -841,15 +854,13 @@ impl Store {
                 );
             }
         }
-        if let Some(t) = filter.start_after {
+        let earliest = filter
+            .start_after
+            .or_else(|| searched.then(|| cereyan_core::now_micros() - 30 * 86_400 * 1_000_000));
+        if let Some(t) = earliest {
             q.push(
                 "COALESCE(r.start_time, r.created_at) >= ?",
                 SqlValue::Integer(t),
-            );
-        } else if searched {
-            q.push(
-                "COALESCE(r.start_time, r.created_at) >= ?",
-                SqlValue::Integer(cereyan_core::now_micros() - 30 * 86_400 * 1_000_000),
             );
         }
         if let Some(t) = filter.start_before {
@@ -867,7 +878,7 @@ impl Store {
         if let Some(t) = filter.scheduled_after {
             q.push("r.scheduled_time >= ?", SqlValue::Integer(t));
         }
-        q
+        earliest
     }
 
     /// When the earliest run a filter selects began, if it selects any: where
@@ -925,9 +936,82 @@ impl Store {
         })
     }
 
+    /// The ids of the first `count` runs of a filter that names a project, a
+    /// group or a flow, in id order.
+    ///
+    /// As one statement, SQLite reads every run of every matching flow and sorts
+    /// them to keep a page, so the page costs more the longer the history. Here
+    /// each flow gives its own first runs from the index on `(flow_id, id)`, and
+    /// once a page is full a flow is read only past the last id on it.
+    ///
+    /// With an earliest start, id order would walk back through a flow's whole
+    /// history when few runs are recent enough, so the runs come from the index
+    /// on `(flow_id, start_time)` instead: those that started in the range, and
+    /// those that never started, which are placed by when they were created.
+    fn first_run_ids_by_flow(
+        conn: &Connection,
+        filter: &ListRunsFilter,
+        newest_first: bool,
+        count: usize,
+    ) -> Result<Vec<i64>> {
+        let flows = Self::flows_matching(filter);
+        let flow_ids = conn
+            .prepare_cached(&format!("SELECT f.id FROM flow f {}", flows.where_sql()))?
+            .query_map(params_from_iter(flows.args.iter()), |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        let (beyond, within, order, open_end) = if newest_first {
+            ("<", ">", "DESC", i64::MIN)
+        } else {
+            (">", "<", "ASC", i64::MAX)
+        };
+        let mut q = Query::new();
+        q.push("r.flow_id = ?", SqlValue::Integer(0));
+        q.push(&format!("r.id {within} ?"), SqlValue::Integer(open_end));
+        let earliest = Self::push_run_conditions(&mut q, filter);
+        if let Some(c) = filter.cursor {
+            q.push(&format!("r.id {beyond} ?"), SqlValue::Integer(c));
+        }
+        let conditions = q.where_sql();
+        let sql = if let Some(t) = earliest {
+            // `+` keeps SQLite from choosing the id index for the order.
+            q.args.push(SqlValue::Integer(t));
+            format!(
+                "SELECT id FROM (
+                     SELECT r.id FROM run r {conditions} AND r.start_time >= ?{0}
+                     UNION ALL
+                     SELECT r.id FROM run r {conditions} AND r.start_time IS NULL
+                 ) ORDER BY +id {order} LIMIT {count}",
+                q.args.len()
+            )
+        } else {
+            format!("SELECT r.id FROM run r {conditions} ORDER BY r.id {order} LIMIT {count}")
+        };
+        let mut stmt = conn.prepare_cached(&sql)?;
+        let mut ids: Vec<i64> = Vec::new();
+        for flow_id in flow_ids {
+            q.args[0] = SqlValue::Integer(flow_id);
+            if ids.len() == count {
+                q.args[1] = SqlValue::Integer(ids[count - 1]);
+            }
+            let found = stmt
+                .query_map(params_from_iter(q.args.iter()), |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<i64>>>()?;
+            if found.is_empty() {
+                continue;
+            }
+            ids.extend(found);
+            if newest_first {
+                ids.sort_unstable_by(|a, b| b.cmp(a));
+            } else {
+                ids.sort_unstable();
+            }
+            ids.truncate(count);
+        }
+        Ok(ids)
+    }
+
     pub fn list_runs(&self, filter: &ListRunsFilter) -> Result<RunsPage> {
         let limit = filter.limit.unwrap_or(50).clamp(1, 500);
-        let mut q = Self::runs_matching(filter);
         let sort = filter.sort.as_deref().unwrap_or("created_desc");
         let (order, keyset) = match sort {
             "created_asc" => ("r.id ASC", Some(">")),
@@ -939,20 +1023,48 @@ impl Store {
             "scheduled_asc" => ("r.scheduled_time ASC, r.id ASC", None),
             _ => ("r.id DESC", Some("<")),
         };
-        if let (Some(c), Some(op)) = (filter.cursor, keyset) {
-            q.push(&format!("r.id {op} ?"), SqlValue::Integer(c));
-        }
-        let sql = format!(
-            "SELECT {RUN_COLUMNS} FROM run r JOIN flow f ON f.id = r.flow_id {} ORDER BY {order} LIMIT {}",
-            q.where_sql(),
-            limit + 1
-        );
+        // A flow id, a schedule, a backfill or a scheduled time has an index of
+        // its own to start from. No index serves a state within a time range by
+        // flow; walking the runs in that state is the better guess there.
+        let ranged = filter.start_after.is_some()
+            || !filter.params.is_empty()
+            || !filter.attributes.is_empty();
+        let by_flow = keyset.is_some()
+            && (filter.project.is_some() || filter.group.is_some() || filter.flow.is_some())
+            && filter.flow_id.is_none()
+            && filter.schedule_id.is_none()
+            && filter.backfill_id.is_none()
+            && filter.scheduled_after.is_none()
+            && !(ranged && filter.state_type.is_some());
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare_cached(&sql)?;
-            let rows = stmt
-                .query_map(params_from_iter(q.args.iter()), run_from_row)?
-                .collect::<rusqlite::Result<Vec<Run>>>()?;
-            let mut items = rows;
+            // One view of the database for the ids and the rows they name.
+            let tx = conn.unchecked_transaction()?;
+            let (q, picked) = if by_flow {
+                let ids = Self::first_run_ids_by_flow(&tx, filter, keyset == Some("<"), limit + 1)?;
+                let ids: Vec<String> = ids.iter().map(i64::to_string).collect();
+                (Query::new(), format!("WHERE r.id IN ({})", ids.join(",")))
+            } else {
+                let mut q = Self::runs_matching(filter);
+                if let (Some(c), Some(op)) = (filter.cursor, keyset) {
+                    q.push(&format!("r.id {op} ?"), SqlValue::Integer(c));
+                }
+                let picked = q.where_sql();
+                (q, picked)
+            };
+            let sql = format!(
+                "SELECT {RUN_COLUMNS} FROM run r JOIN flow f ON f.id = r.flow_id {picked} ORDER BY {order} LIMIT {}",
+                limit + 1
+            );
+            let read = |stmt: &mut rusqlite::Statement| {
+                stmt.query_map(params_from_iter(q.args.iter()), run_from_row)?
+                    .collect::<rusqlite::Result<Vec<Run>>>()
+            };
+            // A list of ids differs every time, so its statement is not kept.
+            let mut items = if by_flow {
+                read(&mut tx.prepare(&sql)?)?
+            } else {
+                read(&mut *tx.prepare_cached(&sql)?)?
+            };
             let next_cursor = if items.len() > limit {
                 items.truncate(limit);
                 if keyset.is_some() {
