@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -59,9 +59,12 @@ struct RunBuffer {
     acked: i64,
     /// Acknowledged sequences the store would not take.
     refused: HashSet<i64>,
-    /// Held while a report of this run is on its way, so that no two carry the
-    /// same events: the server names a refused event only the first time.
-    sending: Arc<Mutex<()>>,
+    /// Held while a report of this run is on its way: shared by ordinary
+    /// reports, which may overlap (the server skips what it already has), and
+    /// alone by one that must learn what became of its events. The server names
+    /// a refused event only the first time, so that one waits for the answers
+    /// of the reports before it.
+    sending: Arc<RwLock<()>>,
 }
 
 impl RunBuffer {
@@ -279,12 +282,13 @@ impl Inner {
         }
     }
 
-    /// Whether a report of the run is on its way from another thread.
-    fn is_sending(&self, run_id: i64) -> bool {
+    /// Whether another thread is confirming events of the run, which keeps
+    /// other reports of it waiting.
+    fn is_confirming(&self, run_id: i64) -> bool {
         let runs = self.runs.lock().unwrap_or_else(|p| p.into_inner());
         runs.get(&run_id).is_some_and(|buf| {
             matches!(
-                buf.sending.try_lock(),
+                buf.sending.try_read(),
                 Err(std::sync::TryLockError::WouldBlock)
             )
         })
@@ -293,7 +297,7 @@ impl Inner {
     /// Send what is buffered and say whether the event `seq` is in the store.
     /// Waits through outages, as `flush_run` does.
     fn confirm(&self, run_id: i64, seq: i64) -> Result<(), String> {
-        self.flush_run(run_id, true)?;
+        while self.flush_chunk(run_id, true, true)?.0 {}
         let runs = self.runs.lock().unwrap_or_else(|p| p.into_inner());
         match runs.get(&run_id) {
             Some(buf) if buf.refused.contains(&seq) => Err("the store refused it".into()),
@@ -307,7 +311,7 @@ impl Inner {
     fn flush_run(&self, run_id: i64, block: bool) -> Result<bool, String> {
         let mut cancel = false;
         loop {
-            let (more, c) = self.flush_chunk(run_id, block)?;
+            let (more, c) = self.flush_chunk(run_id, block, false)?;
             cancel |= c;
             if !more {
                 return Ok(cancel);
@@ -315,8 +319,9 @@ impl Inner {
         }
     }
 
-    /// Send one chunk. Returns (more pending, cancel flag).
-    fn flush_chunk(&self, run_id: i64, block: bool) -> Result<(bool, bool), String> {
+    /// Send one chunk, `alone` when no other report of the run may overlap it.
+    /// Returns (more pending, cancel flag).
+    fn flush_chunk(&self, run_id: i64, block: bool, alone: bool) -> Result<(bool, bool), String> {
         let sending = {
             let runs = self.runs.lock().unwrap_or_else(|p| p.into_inner());
             match runs.get(&run_id) {
@@ -324,7 +329,12 @@ impl Inner {
                 None => return Ok((false, false)),
             }
         };
-        let _sending = sending.lock().unwrap_or_else(|p| p.into_inner());
+        let (_alone, _shared);
+        if alone {
+            _alone = sending.write().unwrap_or_else(|p| p.into_inner());
+        } else {
+            _shared = sending.read().unwrap_or_else(|p| p.into_inner());
+        }
         let events = {
             let mut runs = self.runs.lock().unwrap_or_else(|p| p.into_inner());
             let Some(buf) = runs.get_mut(&run_id) else {
@@ -448,7 +458,7 @@ fn flusher(inner: Arc<Inner>) {
         for run_id in run_ids {
             // A flow thread waiting out an outage for this run must not keep
             // the reporter from the engine's other runs.
-            if inner.is_sending(run_id) {
+            if inner.is_confirming(run_id) {
                 continue;
             }
             let (has_pending, needs_heartbeat) = {
@@ -762,7 +772,7 @@ impl Client {
             // and to log; the events stay buffered.
             let inner = self.inner.clone();
             py.detach(move || {
-                let _ = inner.flush_chunk(run_id, false);
+                let _ = inner.flush_chunk(run_id, false, false);
             });
         } else if backlog.is_multiple_of(FLUSH_EVENTS) {
             self.inner.wake();
