@@ -132,14 +132,17 @@ fn claim(state: &AppState, run_id: i64) -> ApiResult<i64> {
     Ok(state.store.claim_run(run_id, &host, slot, source_hash)?)
 }
 
+/// A run's state in the store. What becomes of a run no engine has is decided
+/// from this: the index is brought up to date just after the store.
+fn stored_state(state: &AppState, run_id: i64) -> Option<cereyan_core::StateType> {
+    let run = state.store.get_run_bare(run_id).ok().flatten()?;
+    Some(run.state.state_type)
+}
+
 /// End a run that is Cancelling and that no engine will stop: one never handed
 /// out, or one whose engine has asked for work again.
 pub(crate) fn end_cancelling(state: &AppState, run_id: i64) {
-    let cancelling = state
-        .index
-        .get(run_id)
-        .is_some_and(|r| r.state.state_type == cereyan_core::StateType::Cancelling);
-    if cancelling {
+    if stored_state(state, run_id) == Some(cereyan_core::StateType::Cancelling) {
         let _ = state.transition_run(
             run_id,
             cereyan_core::State::new(cereyan_core::StateType::Cancelled).with_message("cancelled"),
@@ -166,10 +169,9 @@ pub(crate) enum Settled {
 /// with no engine.
 pub(crate) fn settle_returned(state: &Arc<AppState>, run_id: i64, engine_id: &str) -> Settled {
     use cereyan_core::StateType;
-    let Some(indexed) = state.index.get(run_id) else {
+    let Some(was) = stored_state(state, run_id) else {
         return Settled::Nothing;
     };
-    let was = indexed.state.state_type;
     match was {
         StateType::Cancelling => {
             end_cancelling(state, run_id);
@@ -190,6 +192,10 @@ pub(crate) fn settle_returned(state: &Arc<AppState>, run_id: i64, engine_id: &st
             .let_go_requeued
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Settled::Requeued
+    } else if stored_state(state, run_id) == Some(StateType::Cancelling) {
+        // Cancelled since it was looked at, which is why it was not requeued.
+        end_cancelling(state, run_id);
+        return Settled::Cancelled;
     } else {
         crate::dispatch::crash_run(
             state,

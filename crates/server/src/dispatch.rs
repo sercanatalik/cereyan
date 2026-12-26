@@ -1105,6 +1105,71 @@ mod priority_tests {
         assert_eq!(state_type_of(&state, future.id), StateType::Cancelled);
     }
 
+    /// A cancel that lands as an engine takes the run: the index must end on
+    /// the state the store ended on, or nothing finishes the cancel. One left
+    /// at Pending there was Cancelling in the store for ever.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_index_ends_on_the_state_the_store_ends_on() {
+        let dir = TempDir::new().unwrap();
+        let state = state_with_flows(&dir, &[("p", "etl", None, None)]);
+        let mut apart = Vec::new();
+        // Many at once, so that threads are held up between the two writes.
+        for round in 0..20 {
+            let runs: Vec<i64> = (0..40)
+                .map(|i| plain_run(&state, &format!("r{round}-{i}"), None).1.id)
+                .collect();
+            let start = Arc::new(std::sync::Barrier::new(runs.len() * 2));
+            let racers: Vec<_> = runs
+                .iter()
+                .flat_map(|id| [(*id, StateType::Pending), (*id, StateType::Cancelling)])
+                .map(|(id, next)| {
+                    let (st, start) = (state.clone(), start.clone());
+                    std::thread::spawn(move || {
+                        start.wait();
+                        st.transition_run(id, State::new(next), false).unwrap();
+                    })
+                })
+                .collect();
+            for racer in racers {
+                racer.join().unwrap();
+            }
+            for id in runs {
+                let stored = state_type_of(&state, id);
+                let indexed = state.index.get(id).unwrap().state.state_type;
+                if stored != indexed {
+                    apart.push((id, stored, indexed));
+                }
+            }
+        }
+        assert!(apart.is_empty(), "{} of 800 apart: {apart:?}", apart.len());
+    }
+
+    /// An engine lets go of a run whose cancel the index has not taken yet: the
+    /// run is over, not one to queue again or to end as a crash.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_let_go_run_is_judged_by_the_store() {
+        use crate::api::engine::Settled;
+        let dir = TempDir::new().unwrap();
+        let state = state_with_flows(&dir, &[("p", "etl", None, None)]);
+        state.supervisor.set_warm_engines(8);
+        let (flow, run) = plain_run(&state, "late", None);
+        enqueue_run(&state, &run, &flow, None);
+        poll_as(&state, "e1", &flow).await;
+        state.supervisor.handoff_done(run.id);
+        for next in [StateType::Pending, StateType::Cancelling] {
+            state
+                .transition_run(run.id, State::new(next), false)
+                .unwrap();
+        }
+        state
+            .index
+            .update(run.id, |r| r.state = State::new(StateType::Pending));
+        let (_, settled) = poll_as(&state, "e1", &flow).await;
+        assert_eq!(settled, vec![Settled::Cancelled]);
+        assert_eq!(state_type_of(&state, run.id), StateType::Cancelled);
+        assert_eq!(let_go_counts(&state), (0, 0));
+    }
+
     /// Poll as engine `id` of `flow`'s module and settle what it let go of,
     /// as the work handler does.
     async fn poll_as(

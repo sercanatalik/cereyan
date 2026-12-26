@@ -585,6 +585,7 @@ pub async fn cancel_backfill_inner(state: &Arc<AppState>, id: i64) -> ApiResult<
             for id in &ids {
                 st.timer.remove_run_events(*id);
             }
+            let in_order = st.run_locks.all();
             let accepted = st
                 .store
                 .transition_many(
@@ -603,6 +604,7 @@ pub async fn cancel_backfill_inner(state: &Arc<AppState>, id: i64) -> ApiResult<
                         .bulk_terminal(flow_id, &group, prev, StateType::Cancelled);
                 }
             }
+            drop(in_order);
             for id in &accepted {
                 st.supervisor.run_finished(*id);
             }

@@ -4,6 +4,8 @@
 
 - **Listing a project's latest runs no longer slows down as its history grows.** `GET /api/runs`, the Runs page and the MCP tool `list_runs`, filtered by project, group or flow name, read and sorted every run of the matching flows to show one page. They now read only the newest runs of each flow or, with a start time to search from, only the runs since then. Searches by run name, tag, parameter or attribute still read the runs they search.
 
+- **Fix: a run cancelled just as an engine took it could stay Cancelling for ever.** The server recorded the two changes in one order in the database and sometimes in the other in memory, and then took the run for one that was still waiting to start, so nothing finished the cancel. The engine and the run's slots were free again, but the run stayed among the active ones.
+
 ## 4.2.0 (2026-12-26)
 
 - **An event a running flow emits reaches the server in about a millisecond.** `emit_event` waited for the engine's next 100 ms report, so a rule on an event from a long-running flow started up to 100 ms late. The event now wakes the reporter. Events emitted in a tight loop are still sent in batches, at least 5 ms apart, and a server that is down is still retried with backoff. A flow that emits steadily, for example every 10 ms, sends more and smaller reports than before.

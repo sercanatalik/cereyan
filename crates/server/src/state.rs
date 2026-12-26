@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use cereyan_core::{now_micros, Event, Run, State, StateType, TaskRun};
 use cereyan_store::{Store, StoreError};
@@ -19,6 +19,35 @@ use crate::supervisor::{EngineKey, Supervisor};
 use crate::timer::Timer;
 use crate::{ServeConfig, ServerError};
 
+/// Locks that make a change of a run's state one step for the store and the
+/// index together. Two threads changing one run (an engine taking it, a cancel)
+/// are put in order by the store; without this the index could take the two
+/// changes the other way round and keep the earlier state for good. A run's lock
+/// is one of a fixed number, so unrelated runs seldom wait for each other.
+pub struct RunLocks(Vec<Mutex<()>>);
+
+impl Default for RunLocks {
+    fn default() -> RunLocks {
+        RunLocks((0..256).map(|_| Mutex::new(())).collect())
+    }
+}
+
+impl RunLocks {
+    /// Hold the lock of one run. Take no other run's lock while holding it.
+    fn one(&self, run_id: i64) -> MutexGuard<'_, ()> {
+        let i = run_id.rem_euclid(self.0.len() as i64) as usize;
+        self.0[i].lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Hold the locks of every run, for a change of many at once.
+    pub fn all(&self) -> Vec<MutexGuard<'_, ()>> {
+        self.0
+            .iter()
+            .map(|l| l.lock().unwrap_or_else(|e| e.into_inner()))
+            .collect()
+    }
+}
+
 pub struct AppState {
     pub config: ServeConfig,
     /// What agents may be given on this host, once the host has worked it out.
@@ -27,6 +56,8 @@ pub struct AppState {
     pub agent_catalogue: std::sync::OnceLock<serde_json::Value>,
     pub store: Arc<Store>,
     pub index: ActiveIndex,
+    /// Keeps the index in step with the store; see [`RunLocks`].
+    pub run_locks: RunLocks,
     pub stream: Broadcaster,
     pub supervisor: Supervisor,
     pub scheduler: Scheduler,
@@ -276,6 +307,7 @@ impl AppState {
             config,
             store,
             index: ActiveIndex::new(),
+            run_locks: RunLocks::default(),
             stream: Broadcaster::new(),
             dispatcher,
             authenticator,
@@ -529,6 +561,8 @@ impl AppState {
         state: State,
         force: bool,
     ) -> Result<TransitionResult, StoreError> {
+        // Held until the index has the new state too.
+        let in_order = self.run_locks.one(run_id);
         let previous = self.store.get_run(run_id)?;
         let Some(previous) = previous else {
             return Err(StoreError::NotFound("run"));
@@ -579,6 +613,7 @@ impl AppState {
             }
         }
         self.index.transition(&run, prev_state.as_ref());
+        drop(in_order);
         if run.state.is_terminal() || run.state.state_type == StateType::Paused {
             // A paused run gives its engine and resources back while it waits.
             self.supervisor.run_finished(run_id);
