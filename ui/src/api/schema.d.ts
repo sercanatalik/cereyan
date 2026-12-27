@@ -2356,6 +2356,12 @@ export interface components {
             engine_id: string;
             /** Format: int64 */
             run_id: number;
+            /**
+             * Format: int64
+             * @description Hold the answer for up to this many milliseconds (max 30000), until the
+             *     engine must stop the run. 0 answers at once.
+             */
+            wait_ms?: number;
         };
         HeartbeatResponse: {
             commands: Record<string, never>[];

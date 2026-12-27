@@ -1144,6 +1144,85 @@ mod priority_tests {
         assert!(apart.is_empty(), "{} of 800 apart: {apart:?}", apart.len());
     }
 
+    /// Ask about `run` as its engine does, holding the answer for `wait_ms`.
+    async fn ask(state: &Arc<AppState>, run: i64, wait_ms: u64) -> serde_json::Value {
+        let req = crate::api::engine::HeartbeatRequest {
+            engine_id: "e1".into(),
+            run_id: run,
+            wait_ms,
+        };
+        let headers = axum::http::HeaderMap::new();
+        let st = axum::extract::State(state.clone());
+        let answer = crate::api::engine::heartbeat(st, headers, axum::Json(req)).await;
+        answer.map(|j| j.0).unwrap_or_else(|_| panic!("refused"))
+    }
+
+    /// The answer an engine waits for comes when the run must stop, however
+    /// that came about, and not before.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_held_heartbeat_is_answered_when_the_run_must_stop() {
+        let dir = TempDir::new().unwrap();
+        let state = state_with_flows(&dir, &[("p", "etl", None, None)]);
+        let held = |name: &str| {
+            let run = plain_run(&state, name, None).1.id;
+            state
+                .transition_run(run, State::new(StateType::Pending), false)
+                .unwrap();
+            state.index.update(run, |r| r.engine_id = Some("e1".into()));
+            let st = state.clone();
+            (
+                run,
+                tokio::spawn(async move { ask(&st, run, 20_000).await }),
+            )
+        };
+        let soon = std::time::Duration::from_secs(5);
+        let pause = || tokio::time::sleep(std::time::Duration::from_millis(100));
+        let going_on = json!({"cancel": false, "active": true});
+
+        // Cancelled; a cancel already asked for is answered without waiting.
+        let (run, answer) = held("cancelled");
+        pause().await;
+        assert!(!answer.is_finished());
+        state
+            .transition_run(run, State::new(StateType::Running), false)
+            .unwrap();
+        pause().await;
+        assert!(!answer.is_finished(), "a run that goes on is not stopped");
+        state
+            .transition_run(run, State::new(StateType::Cancelling), false)
+            .unwrap();
+        let stop = json!({"cancel": true, "active": true});
+        let first = tokio::time::timeout(soon, answer).await.unwrap().unwrap();
+        assert_eq!(first, stop);
+        let again = tokio::time::timeout(soon, ask(&state, run, 20_000)).await;
+        assert_eq!(again.unwrap(), stop);
+
+        // Ended on the server.
+        let (run, answer) = held("ended");
+        pause().await;
+        state
+            .transition_run(run, State::new(StateType::Cancelled), false)
+            .unwrap();
+        let ended = tokio::time::timeout(soon, answer).await.unwrap().unwrap();
+        assert_eq!(ended, json!({"cancel": false, "active": false}));
+
+        // No longer this engine's.
+        let (run, answer) = held("moved");
+        pause().await;
+        state.index.update(run, |r| r.engine_id = None);
+        let moved = tokio::time::timeout(soon, answer).await.unwrap().unwrap();
+        assert_eq!(moved, going_on);
+
+        // Nothing happened: the time is up, or none was asked for.
+        let (run, _answer) = held("quiet");
+        for wait in [150, 0] {
+            let asked = std::time::Instant::now();
+            assert_eq!(ask(&state, run, wait).await, going_on);
+            assert!(asked.elapsed() >= std::time::Duration::from_millis(wait));
+            assert!(asked.elapsed() < soon);
+        }
+    }
+
     /// An engine lets go of a run whose cancel the index has not taken yet: the
     /// run is over, not one to queue again or to end as a crash.
     #[tokio::test(flavor = "multi_thread")]

@@ -2340,6 +2340,12 @@
           "run_id": {
             "format": "int64",
             "type": "integer"
+          },
+          "wait_ms": {
+            "description": "Hold the answer for up to this many milliseconds (max 30000), until the\nengine must stop the run. 0 answers at once.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [

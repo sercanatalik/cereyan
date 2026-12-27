@@ -63,6 +63,30 @@ pub struct ReportResponse {
 pub struct HeartbeatRequest {
     pub engine_id: String,
     pub run_id: i64,
+    /// Hold the answer for up to this many milliseconds (max 30000), until the
+    /// engine must stop the run. 0 answers at once.
+    #[serde(default)]
+    pub wait_ms: u64,
+}
+
+/// Wait until `engine_id` must stop the run (it is being cancelled, or is over),
+/// the engine no longer holds it, the server stops, or `wait` is up.
+async fn wait_for_stop(state: &AppState, run_id: i64, engine_id: &str, wait: Duration) {
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut shutdown = state.shutdown.clone();
+    while let Some(signal) = state.index.stop_signal(run_id, engine_id) {
+        // Registered before looking again, so a cancel between the two is seen.
+        let notified = signal.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if state.index.stop_signal(run_id, engine_id).is_none() {
+            return;
+        }
+        tokio::select! {
+            r = tokio::time::timeout_at(deadline, notified) => if r.is_err() { return },
+            Ok(()) = shutdown.changed() => return,
+        }
+    }
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -677,7 +701,13 @@ pub async fn heartbeat(
     tokio::task::spawn_blocking(move || check_lease(&st, run_id, &headers))
         .await
         .map_err(|e| ApiError::Internal(e.to_string()))??;
-    Ok(match state.index.heartbeat(req.run_id) {
+    let mut cancel = state.index.heartbeat(run_id);
+    if req.wait_ms > 0 && cancel == Some(false) {
+        let wait = Duration::from_millis(req.wait_ms.min(30_000));
+        wait_for_stop(&state, run_id, &req.engine_id, wait).await;
+        cancel = state.index.cancel_requested(run_id);
+    }
+    Ok(match cancel {
         Some(cancel) => Json(serde_json::json!({"cancel": cancel, "active": true})),
         None => Json(serde_json::json!({"cancel": false, "active": false})),
     })

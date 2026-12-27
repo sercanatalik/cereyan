@@ -1,11 +1,12 @@
 //! In-memory working set: non-terminal runs and counters, rebuilt on start.
 
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use cereyan_core::{Run, State, StateType};
 use serde::Serialize;
+use tokio::sync::Notify;
 
 use crate::supervisor::EngineKey;
 
@@ -23,6 +24,9 @@ pub struct ActiveRun {
     pub terminated_at: Option<Instant>,
     pub key: EngineKey,
     pub adopted: bool,
+    /// Signalled when the engine holding the run may have to stop it: it is
+    /// being cancelled, it left the index, or another engine has it.
+    pub stop_signal: Arc<Notify>,
 }
 
 #[derive(Default)]
@@ -39,6 +43,13 @@ struct Inner {
 /// Is this state a run waiting on a durable event?
 fn is_awaiting_event(state: &State) -> bool {
     state.state_type == StateType::Paused && state.name == "AwaitingEvent"
+}
+
+/// Take a run out of the working set and tell whoever waits on it.
+fn drop_active(inner: &mut Inner, run_id: i64) {
+    if let Some(r) = inner.active.remove(&run_id) {
+        r.stop_signal.notify_waiters();
+    }
 }
 
 pub struct ActiveIndex {
@@ -116,7 +127,9 @@ impl ActiveIndex {
     /// Forget every run held in memory; a reset reloads what is left.
     pub fn clear_active(&self) {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        inner.active.clear();
+        for (_, r) in inner.active.drain() {
+            r.stop_signal.notify_waiters();
+        }
         inner.awaiting_event.clear();
         self.has_event_waiters
             .store(false, std::sync::atomic::Ordering::Release);
@@ -134,8 +147,8 @@ impl ActiveIndex {
             .filter(|(_, r)| r.flow_id == flow_id)
             .map(|(id, _)| *id)
             .collect();
-        inner.active.retain(|_, r| r.flow_id != flow_id);
         for id in dropped {
+            drop_active(&mut inner, id);
             self.set_waiting(&mut inner, id, false);
         }
     }
@@ -169,6 +182,7 @@ impl ActiveIndex {
                     terminated_at: None,
                     key,
                     adopted,
+                    stop_signal: Arc::default(),
                 },
             );
             if is_awaiting_event(&run.state) {
@@ -200,6 +214,7 @@ impl ActiveIndex {
                 terminated_at: None,
                 key,
                 adopted: true,
+                stop_signal: Arc::default(),
             },
         );
         if is_awaiting_event(&run.state) {
@@ -232,7 +247,7 @@ impl ActiveIndex {
         }
         *flow_counts.entry(run.state.state_type).or_insert(0) += 1;
         if run.state.is_terminal() {
-            inner.active.remove(&run.id);
+            drop_active(&mut inner, run.id);
             self.set_waiting(&mut inner, run.id, false);
         } else {
             self.set_waiting(&mut inner, run.id, is_awaiting_event(&run.state));
@@ -244,6 +259,7 @@ impl ActiveIndex {
                     if entry.cancelling_since.is_none() {
                         entry.cancelling_since = Some(Instant::now());
                     }
+                    entry.stop_signal.notify_waiters();
                 }
             }
         }
@@ -264,14 +280,14 @@ impl ActiveIndex {
         *p = (*p - n).max(0);
         *counts.entry(next).or_insert(0) += n;
         for id in run_ids {
-            inner.active.remove(id);
+            drop_active(&mut inner, *id);
             self.set_waiting(&mut inner, *id, false);
         }
     }
 
     pub fn remove_run(&self, run_id: i64, state: Option<&State>, flow_id: i64) {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        inner.active.remove(&run_id);
+        drop_active(&mut inner, run_id);
         self.set_waiting(&mut inner, run_id, false);
         if let Some(s) = state {
             if let Some(n) = inner
@@ -384,7 +400,11 @@ impl ActiveIndex {
         let Some(r) = inner.active.get_mut(&run_id) else {
             return false;
         };
+        let engine = r.engine_id.clone();
         f(r);
+        if r.cancel_requested || r.engine_id != engine {
+            r.stop_signal.notify_waiters();
+        }
         let waiting = is_awaiting_event(&r.state);
         self.set_waiting(&mut inner, run_id, waiting);
         true
@@ -437,6 +457,24 @@ impl ActiveIndex {
             r.last_heartbeat = Instant::now();
             r.cancel_requested
         })
+    }
+
+    /// Whether the run is being cancelled, or None when it is not active: what
+    /// `heartbeat` answers, without counting as one.
+    pub fn cancel_requested(&self, run_id: i64) -> Option<bool> {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        inner.active.get(&run_id).map(|r| r.cancel_requested)
+    }
+
+    /// What to wait on until `engine_id` must stop the run; None when there is
+    /// nothing to wait for, because it must stop now or does not hold the run.
+    pub fn stop_signal(&self, run_id: i64, engine_id: &str) -> Option<Arc<Notify>> {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        inner
+            .active
+            .get(&run_id)
+            .filter(|r| !r.cancel_requested && r.engine_id.as_deref() == Some(engine_id))
+            .map(|r| r.stop_signal.clone())
     }
 
     /// Run totals by state type, with no string allocation.

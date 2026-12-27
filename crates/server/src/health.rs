@@ -389,6 +389,7 @@ pub(crate) mod flow_health_tests {
                 nice: 0,
             },
             adopted: false,
+            stop_signal: Default::default(),
         }
     }
 

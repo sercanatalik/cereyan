@@ -61,6 +61,14 @@ class _CancelWatcher(threading.Thread):
         self._stop = threading.Event()
         self.fired = False
 
+    def start(self) -> None:
+        # From the caller's thread, so that `stop` never comes before it.
+        try:
+            self.client.watch_run(self.run_id)
+        except RuntimeError:  # no thread to spare: the heartbeats still bring a cancel
+            pass
+        super().start()
+
     def run(self) -> None:
         main = threading.main_thread().ident
         while not self._stop.wait(0.2):
@@ -80,6 +88,7 @@ class _CancelWatcher(threading.Thread):
 
     def stop(self) -> None:
         self._stop.set()
+        self.client.unwatch_run()
 
 
 def execute_job(client: _core.Client, work: dict, module) -> None:

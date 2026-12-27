@@ -28,6 +28,15 @@ const FLUSH_EVENTS: usize = 2_000;
 /// grow with the run.
 const HIGH_WATER: usize = 10_000;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+/// How long the server may hold the request that waits for a cancel.
+const CANCEL_WAIT: Duration = Duration::from_secs(25);
+/// A run is watched for a cancel once it has executed this long, so a short run
+/// costs no extra request. A cancel before then is answered by the first one.
+const WATCH_AFTER: Duration = Duration::from_millis(250);
+/// Least time between two of those requests, for a server that does not hold them.
+const WATCH_GAP: Duration = Duration::from_secs(1);
+/// The pause once the answer is known: until another run is watched.
+const NOTHING_MORE: Duration = Duration::from_secs(24 * 3600);
 const MAX_RETRY: Duration = Duration::from_secs(600);
 /// An idle engine (no run in progress) stops waiting for a server sooner.
 const IDLE_RETRY: Duration = Duration::from_secs(30);
@@ -52,6 +61,10 @@ struct RunBuffer {
     logs: Vec<NewLog>,
     last_contact: Option<Instant>,
     cancel: bool,
+    /// This engine has reported the run's end, or is doing so: that the server
+    /// no longer counts it as active is no reason to stop what is left to do
+    /// (its hooks).
+    over: bool,
     dropped_logs: usize,
     /// The highest sequence the server has acknowledged. Buffered events can
     /// also be dropped (the run was deleted or handed to another engine), so an
@@ -101,6 +114,21 @@ impl RunBuffer {
     }
 }
 
+/// What the server says about a run this engine executes.
+struct Standing {
+    cancel: bool,
+    /// The server no longer has the run among its active ones.
+    ended: bool,
+}
+
+/// The run whose cancel is waited for. `turn` changes with every start and
+/// stop, so an answer about an earlier execution is told from a current one.
+#[derive(Default)]
+struct Watch {
+    turn: u64,
+    run_id: Option<i64>,
+}
+
 struct Inner {
     base: String,
     engine_id: String,
@@ -116,6 +144,7 @@ struct Inner {
     last_failure_log: Mutex<Option<Instant>>,
     /// Set and signalled to wake the reporter before its interval is up.
     wake: (Mutex<bool>, std::sync::Condvar),
+    watch: (Mutex<Watch>, std::sync::Condvar),
 }
 
 /// Root certificates from `SSL_CERT_FILE` and `SSL_CERT_DIR` when either is set
@@ -411,35 +440,133 @@ impl Inner {
         }
     }
 
-    fn heartbeat(&self, run_id: i64) -> Result<bool, String> {
-        let body = json!({"engine_id": self.engine_id, "run_id": run_id});
-        let (status, value) = self.post_json(&self.agent, "/api/engine/heartbeat", &body)?;
+    /// Ask the server whether to go on with the run. With `wait`, it holds the
+    /// answer until the run must stop or the time is up.
+    fn standing(&self, run_id: i64, wait: Duration) -> Result<Standing, String> {
+        let body = json!({
+            "engine_id": self.engine_id, "run_id": run_id, "wait_ms": wait.as_millis() as u64,
+        });
+        let agent = if wait.is_zero() {
+            &self.agent
+        } else {
+            &self.long_agent
+        };
+        let (status, value) = self.post_json(agent, "/api/engine/heartbeat", &body)?;
         if is_stale_lease(status, &value) {
             // The run was handed to another engine: stop it here.
-            let mut runs = self.runs.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(buf) = runs.get_mut(&run_id) {
-                buf.cancel = true;
-            }
-            return Ok(true);
+            return Ok(Standing {
+                cancel: true,
+                ended: false,
+            });
         }
         if status >= 300 {
             return Err(format!("heartbeat status {status}"));
         }
-        // `active: false`: the server no longer has this run among its active
-        // ones (it was ended there, or deleted). Executing it further would run
-        // a body the server calls over, so it is stopped like a cancel.
-        let ended = value.get("active").and_then(|v| v.as_bool()) == Some(false);
-        let cancel = ended
-            || value
-                .get("cancel")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+        let flag = |name| value.get(name).and_then(Value::as_bool);
+        Ok(Standing {
+            cancel: flag("cancel") == Some(true),
+            // The run was ended on the server, or deleted. Executing it further
+            // would run a body the server calls over, so it is stopped like a
+            // cancel, unless its end came from here.
+            ended: flag("active") == Some(false),
+        })
+    }
+
+    fn heartbeat(&self, run_id: i64) -> Result<bool, String> {
+        let answer = self.standing(run_id, Duration::ZERO)?;
+        let mut runs = self.runs.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(buf) = runs.get_mut(&run_id) else {
+            return Ok(answer.cancel || answer.ended);
+        };
+        buf.last_contact = Some(Instant::now());
+        buf.heed(&answer);
+        Ok(buf.cancel)
+    }
+
+    /// Note that this engine is reporting the run's end, or that the server
+    /// would not have it.
+    fn set_over(&self, run_id: i64, over: bool) {
         let mut runs = self.runs.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(buf) = runs.get_mut(&run_id) {
-            buf.last_contact = Some(Instant::now());
-            buf.cancel = buf.cancel || cancel;
+            buf.over = over;
         }
-        Ok(cancel)
+    }
+
+    fn set_watch(&self, run_id: Option<i64>) {
+        let (lock, signal) = &self.watch;
+        let mut watch = lock.lock().unwrap_or_else(|p| p.into_inner());
+        watch.turn += 1;
+        watch.run_id = run_id;
+        signal.notify_all();
+    }
+
+    /// Wait up to `time` and say whether `turn` is still the current one.
+    fn still_watching(&self, turn: u64, time: Duration) -> bool {
+        let (lock, signal) = &self.watch;
+        let watch = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let (watch, _) = signal
+            .wait_timeout_while(watch, time, |w| w.turn == turn)
+            .unwrap_or_else(|p| p.into_inner());
+        watch.turn == turn
+    }
+
+    /// Wait for a run to watch; None once the client is closed.
+    fn next_watch(&self) -> Option<(u64, i64)> {
+        let (lock, signal) = &self.watch;
+        let mut watch = lock.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if self.stop.load(Ordering::SeqCst) {
+                return None;
+            }
+            if let Some(run_id) = watch.run_id {
+                return Some((watch.turn, run_id));
+            }
+            watch = signal.wait(watch).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+}
+
+impl RunBuffer {
+    fn heed(&mut self, answer: &Standing) {
+        self.cancel |= answer.cancel || (answer.ended && !self.over);
+    }
+}
+
+/// Keeps one request about the running run open at the server, which answers it
+/// the moment the run must stop. Without it a run that reports nothing hears of
+/// a cancel at its next heartbeat. The heartbeats go on beside it: they are what
+/// says the engine is alive, and they still carry a cancel if this cannot.
+fn cancel_waiter(inner: Arc<Inner>) {
+    while let Some((turn, run_id)) = inner.next_watch() {
+        let mut backoff = WATCH_GAP;
+        let mut pause = WATCH_AFTER;
+        while inner.still_watching(turn, pause) {
+            let asked = Instant::now();
+            pause = match inner.standing(run_id, CANCEL_WAIT) {
+                Ok(answer) => {
+                    if !inner.still_watching(turn, Duration::ZERO) {
+                        break;
+                    }
+                    let mut runs = inner.runs.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(buf) = runs.get_mut(&run_id) {
+                        buf.heed(&answer);
+                    }
+                    backoff = WATCH_GAP;
+                    if answer.cancel || answer.ended {
+                        // Nothing more to learn about this execution.
+                        NOTHING_MORE
+                    } else {
+                        WATCH_GAP.saturating_sub(asked.elapsed())
+                    }
+                }
+                // The reporter logs an unreachable server.
+                Err(_) => {
+                    let pause = backoff;
+                    backoff = (backoff * 2).min(HEARTBEAT_INTERVAL);
+                    pause
+                }
+            };
+        }
     }
 }
 
@@ -518,6 +645,8 @@ pub(crate) fn parse_state(
 pub struct Client {
     inner: Arc<Inner>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    /// Whether the thread that waits for cancels runs; the first run starts it.
+    waiter: Mutex<bool>,
 }
 
 #[pymethods]
@@ -549,6 +678,7 @@ impl Client {
             stop: AtomicBool::new(false),
             last_failure_log: Mutex::new(None),
             wake: (Mutex::new(false), std::sync::Condvar::new()),
+            watch: Default::default(),
         });
         let thread_inner = inner.clone();
         let handle = std::thread::Builder::new()
@@ -558,6 +688,7 @@ impl Client {
         Ok(Client {
             inner,
             thread: Mutex::new(Some(handle)),
+            waiter: Mutex::new(false),
         })
     }
 
@@ -688,7 +819,18 @@ impl Client {
                 "type": state.state_type, "name": state.name, "message": state.message,
                 "details": state.details, "force": force,
             });
-            match inner.post_retry(&format!("/api/runs/{run_id}/transition"), &body, MAX_RETRY) {
+            let ends = state.is_terminal() || state.state_type == StateType::Paused;
+            // Before it is sent: the server may say the run is no longer active
+            // before its answer to this is here.
+            if ends {
+                inner.set_over(run_id, true);
+            }
+            let answer =
+                inner.post_retry(&format!("/api/runs/{run_id}/transition"), &body, MAX_RETRY);
+            if ends && !matches!(&answer, Ok((status, _)) if *status < 300) {
+                inner.set_over(run_id, false);
+            }
+            match answer {
                 Ok((status, value)) if status < 300 => Ok((true, value.to_string())),
                 Ok((409, value)) => Ok((false, value.to_string())),
                 Ok((status, value)) => Err(PyRuntimeError::new_err(format!(
@@ -914,6 +1056,27 @@ impl Client {
         .map_err(PyRuntimeError::new_err)
     }
 
+    /// Hear of a cancel of this run as soon as it is asked for, until
+    /// `unwatch_run`. One run at a time.
+    fn watch_run(&self, run_id: i64) -> PyResult<()> {
+        let mut started = self.waiter.lock().unwrap_or_else(|p| p.into_inner());
+        if !*started {
+            // Not joined on close: it may be in a request the server is holding.
+            let inner = self.inner.clone();
+            std::thread::Builder::new()
+                .name("cereyan-cancel".into())
+                .spawn(move || cancel_waiter(inner))
+                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            *started = true;
+        }
+        self.inner.set_watch(Some(run_id));
+        Ok(())
+    }
+
+    fn unwatch_run(&self) {
+        self.inner.set_watch(None);
+    }
+
     fn cancel_requested(&self, run_id: i64) -> bool {
         self.inner
             .runs
@@ -965,6 +1128,7 @@ impl Client {
 
     fn close(&self, py: Python<'_>) {
         self.inner.stop.store(true, Ordering::SeqCst);
+        self.inner.set_watch(None);
         self.inner.wake();
         let handle = self.thread.lock().unwrap_or_else(|p| p.into_inner()).take();
         py.detach(move || {

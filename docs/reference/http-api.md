@@ -1970,6 +1970,7 @@ Type: any.
 |---|---|---|---|
 | `engine_id` | string | yes |  |
 | `run_id` | integer (int64) | yes |  |
+| `wait_ms` | integer (int64) | no | Hold the answer for up to this many milliseconds (max 30000), until the engine must stop the run. 0 answers at once. |
 
 ### `HeartbeatResponse`
 
