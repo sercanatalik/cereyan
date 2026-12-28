@@ -31,6 +31,10 @@ def gated(gate: str, seconds: float = 60.0):
     while not os.path.exists(gate) and time.time() < end:
         time.sleep(0.05)
 
+@app.flow(timeout_seconds=1)
+def overlong():
+    time.sleep(30)
+
 @app.flow(runs_on="server")
 def pinned(gate: str, seconds: float = 60.0):
     end = time.time() + seconds
@@ -205,6 +209,25 @@ def test_runs_spill_over_to_a_worker_and_record_where_they_ran(srv, workers, tmp
     assert srv.wait_run(second["id"])["state"]["type"] == "Completed"
     timeline = api(srv, "GET", f"/api/workers/{view['id']}/timeline")
     assert [r["run_id"] for r in timeline["runs"]] == [second["id"]]
+
+
+def test_a_timeout_on_a_worker_does_not_end_the_next_run(srv, workers, tmp_path):
+    # The worker ends the timed-out run's engine at its next heartbeat, up to 5 s
+    # later. The engine has let go of that run by then.
+    w = workers(name="w1", processors=1)
+    wait_for(lambda: online(srv, "w1"), what="w1 online")
+    gate = str(tmp_path / "gate")
+    blocker = srv.client.run("pinned", gate=gate)
+    srv.wait_run(blocker["id"], until=lambda r: r["state"]["type"] == "Running")
+    slow = srv.client.run("overlong")
+    following = srv.client.run("gated", gate=gate)
+    ended = srv.wait_run(slow["id"], timeout=60)
+    assert ended["state"]["name"] == "TimedOut" and ended["host"] == "w1", w.read_log()
+    srv.wait_run(following["id"], until=lambda r: r["state"]["type"] == "Running", timeout=60)
+    time.sleep(7)  # past the worker's next heartbeat
+    open(gate, "w").close()
+    done = srv.wait_run(following["id"])
+    assert done["state"]["type"] == "Completed" and done["host"] == "w1", w.read_log()
 
 
 def test_a_flow_pinned_to_the_server_never_goes_to_a_worker(srv, workers, tmp_path):

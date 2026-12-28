@@ -1694,7 +1694,8 @@
           "yielded",
           "worker_offline",
           "shutdown",
-          "resetting"
+          "resetting",
+          "run_stopped"
         ],
         "type": "string"
       },

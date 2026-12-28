@@ -2097,7 +2097,7 @@ export interface components {
          * @description Why an engine was told to exit. Sent to the engine with `exit` and logged.
          * @enum {string}
          */
-        ExitReason: "evicted" | "max_runs" | "stale_module" | "over_capacity" | "yielded" | "worker_offline" | "shutdown" | "resetting";
+        ExitReason: "evicted" | "max_runs" | "stale_module" | "over_capacity" | "yielded" | "worker_offline" | "shutdown" | "resetting" | "run_stopped";
         /** @description An armed expectation of a proactive rule. */
         Expectation: {
             armed_at: components["schemas"]["i64"];

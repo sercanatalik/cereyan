@@ -519,6 +519,9 @@ pub fn flow_timeout(state: &Arc<AppState>, run_id: i64) {
     let secs = options.timeout_seconds.unwrap_or(0.0);
     let mut s = State::named(StateName::TimedOut);
     s.message = Some(format!("timed out after {secs} s"));
+    // Before the run ends: its engine hears of that at once and may ask for
+    // work before it is ended below.
+    state.supervisor.retire_engine_of(run_id);
     if let Ok(TransitionResult::Accepted(_)) = state.transition_run(run_id, s, false) {
         if let Some(crate::supervisor::Location::Worker(worker_id)) = active
             .engine_id
@@ -1142,6 +1145,34 @@ mod priority_tests {
             }
         }
         assert!(apart.is_empty(), "{} of 800 apart: {apart:?}", apart.len());
+    }
+
+    /// A run that timed out ends at once and its engine is ended a moment later.
+    /// An engine that asks for work in between gets none: the run it was given
+    /// would be ended with it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_engine_about_to_be_ended_is_given_no_work() {
+        use crate::supervisor::{ExitReason, WorkDecision};
+        let dir = TempDir::new().unwrap();
+        let state = state_with_flows(&dir, &[("p", "etl", None, None)]);
+        state.supervisor.set_warm_engines(8);
+        let (flow, slow) = plain_run(&state, "slow", None);
+        enqueue_run(&state, &slow, &flow, None);
+        let (taken, _) = poll_as(&state, "e1", &flow).await;
+        assert!(matches!(taken, WorkDecision::Run(id) if id == slow.id));
+        state.supervisor.handoff_done(slow.id);
+        for next in [StateType::Pending, StateType::Running] {
+            state
+                .transition_run(slow.id, State::new(next), false)
+                .unwrap();
+        }
+        let (_, next) = plain_run(&state, "next", None);
+        enqueue_run(&state, &next, &flow, None);
+        flow_timeout(&state, slow.id);
+        assert_eq!(state_type_of(&state, slow.id), StateType::Failed);
+        let (asked, _) = poll_as(&state, "e1", &flow).await;
+        assert!(matches!(asked, WorkDecision::Exit(ExitReason::RunStopped)));
+        assert!(state.supervisor.has_owner(next.id), "still in line");
     }
 
     /// Ask about `run` as its engine does, holding the answer for `wait_ms`.

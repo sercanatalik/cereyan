@@ -177,10 +177,12 @@ pub enum ExitReason {
     Shutdown,
     /// The server is resetting its database.
     Resetting,
+    /// The server is ending it to stop the run it had.
+    RunStopped,
 }
 
 impl ExitReason {
-    pub const ALL: [ExitReason; 8] = [
+    pub const ALL: [ExitReason; 9] = [
         ExitReason::Evicted,
         ExitReason::MaxRuns,
         ExitReason::StaleModule,
@@ -189,6 +191,7 @@ impl ExitReason {
         ExitReason::WorkerOffline,
         ExitReason::Shutdown,
         ExitReason::Resetting,
+        ExitReason::RunStopped,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -201,6 +204,7 @@ impl ExitReason {
             ExitReason::WorkerOffline => "worker_offline",
             ExitReason::Shutdown => "shutdown",
             ExitReason::Resetting => "resetting",
+            ExitReason::RunStopped => "run_stopped",
         }
     }
 
@@ -2966,6 +2970,23 @@ impl Supervisor {
         self.notify.notify_waiters();
     }
 
+    /// Give the engine that holds `run_id` no more work, because it is about to
+    /// be ended. It may let go of the run and ask for work before that happens,
+    /// and the run it was given then would be ended in its place. Returns
+    /// whether an engine holds the run.
+    pub fn retire_engine_of(&self, run_id: i64) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let holder = inner
+            .engines
+            .values_mut()
+            .find(|e| e.current_run == Some(run_id));
+        let held = holder.is_some();
+        if let Some(e) = holder {
+            e.request_exit(ExitReason::RunStopped);
+        }
+        held
+    }
+
     pub fn engine_for_run(&self, run_id: i64) -> Option<(String, Option<u32>)> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner
@@ -3460,7 +3481,10 @@ fn supervise_once(state: &Arc<AppState>) {
                         .with_message("the worker did not stop the run in time"),
                     false,
                 );
-            } else if elapsed > sup.cancel_grace && active.terminated_at.is_none() {
+            } else if elapsed > sup.cancel_grace
+                && active.terminated_at.is_none()
+                && sup.retire_engine_of(active.id)
+            {
                 sup.command_worker(
                     worker_id,
                     json!({"cmd": "cancel", "run_id": active.id, "engine_id": active.engine_id}),
@@ -3482,13 +3506,18 @@ fn supervise_once(state: &Arc<AppState>) {
             continue;
         }
         if elapsed > sup.cancel_grace * 2 {
-            process::kill(pid);
+            if sup.retire_engine_of(active.id) {
+                process::kill(pid);
+            }
             let _ = state.transition_run(
                 active.id,
                 State::new(StateType::Cancelled).with_message("killed"),
                 false,
             );
-        } else if elapsed > sup.cancel_grace && active.terminated_at.is_none() {
+        } else if elapsed > sup.cancel_grace
+            && active.terminated_at.is_none()
+            && sup.retire_engine_of(active.id)
+        {
             process::terminate(pid);
             state
                 .index

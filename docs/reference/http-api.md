@@ -1817,7 +1817,7 @@ One engine as the Queue page shows it.
 
 Why an engine was told to exit. Sent to the engine with `exit` and logged.
 
-One of: `evicted`, `max_runs`, `stale_module`, `over_capacity`, `yielded`, `worker_offline`, `shutdown`, `resetting`.
+One of: `evicted`, `max_runs`, `stale_module`, `over_capacity`, `yielded`, `worker_offline`, `shutdown`, `resetting`, `run_stopped`.
 
 ### `Expectation`
 

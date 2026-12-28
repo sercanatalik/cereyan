@@ -5,6 +5,7 @@
 - **Fix: a cancelled run could leave a program running beside the next one.** A cancel stopped the program a flow was waiting for, but not a program that one had started, and the run's `resources` were free for the next run meanwhile. Before the engine reports a run `Cancelled` it now stops everything the run started, with SIGTERM and 5 seconds later SIGKILL. A program started with `start_new_session=True` keeps running, as before. Not on Windows, where only the program itself is stopped.
 - **A run that reports nothing hears of a cancel at once.** It used to hear of it at its next heartbeat, up to 5 seconds later, and so did a run that was deleted or ended on the server. Once a run has executed for 250 ms, its engine keeps one request open that the server answers when the run must stop. `POST /api/engine/heartbeat` takes `wait_ms` for it. A shorter run costs no extra request.
 - **Fix: a hook that ran for more than about 5 seconds after its run had ended was interrupted.** The server's answer that the run was no longer active was taken for a cancel. `on_completion` and `on_failure` hooks now run to their end.
+- **Fix: ending a timed-out run's engine could end the next run instead.** The run is over before its engine is ended, up to 5 seconds before on a remote worker. An engine that asked for work in between was given a run, which then crashed. It is now told to exit, with the reason `run_stopped`. The same holds for an engine ended because its run did not stop within `cancel_grace_secs`.
 
 ## 4.2.1 (2026-12-26)
 
